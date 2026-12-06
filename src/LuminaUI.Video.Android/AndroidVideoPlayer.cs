@@ -1,0 +1,243 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using Android.Views;
+using AndroidX.Media3.Common;
+using AndroidX.Media3.ExoPlayer;
+using Avalonia.Controls;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+
+namespace LuminaUI.Video.Android;
+
+/// <summary>ExoPlayer backend. All members must be used on the Avalonia UI thread.</summary>
+public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
+{
+    private readonly IExoPlayer player;
+    private readonly DispatcherTimer timer;
+    private AndroidVideoVisual? visual;
+    private Uri? source;
+    private VideoPlaybackState state;
+    private TimeSpan position;
+    private TimeSpan? duration;
+    private double buffering, volume = 1;
+    private bool muted, disposed, opened, stopped, ended;
+    private string renderingMode = "OpenGL ES (initializing)";
+    private DateTimeOffset surfaceDeadline;
+    private Exception? surfaceError;
+
+    public AndroidVideoPlayer()
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        player = new ExoPlayerBuilder(global::Android.App.Application.Context).Build()
+            ?? throw new InvalidOperationException("Could not create ExoPlayer.");
+        player.SetAudioAttributes(AndroidX.Media3.Common.AudioAttributes.Default, true);
+        player.SetHandleAudioBecomingNoisy(true);
+        timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        timer.Tick += Tick;
+        timer.Start();
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public event EventHandler? FrameChanged { add { } remove { } }
+    public event EventHandler? Opened;
+    public event EventHandler? Ended;
+    public event EventHandler<VideoErrorEventArgs>? Error;
+
+    public Uri? Source
+    {
+        get => source;
+        set
+        {
+            Verify();
+            if (Equals(source, value) && state != VideoPlaybackState.Failed) return;
+            player.Stop();
+            player.ClearMediaItems();
+            visual?.ClearFrame();
+            source = value;
+            opened = stopped = ended = false;
+            SetPosition(TimeSpan.Zero);
+            SetDuration(null);
+            SetBuffering(0);
+            Notify();
+            if (value is null) { SetState(VideoPlaybackState.Empty); return; }
+            try
+            {
+                if (surfaceError is not null)
+                    throw new InvalidOperationException("The Android video surface is unavailable.", surfaceError);
+                if (!value.IsAbsoluteUri || !(value.IsFile || value.Scheme is "http" or "https" or "content"))
+                    throw new ArgumentException("Only absolute file, content, HTTP and HTTPS URIs are supported.");
+                if (value.IsFile && !File.Exists(value.LocalPath))
+                    throw new FileNotFoundException("Video file does not exist.", value.LocalPath);
+                var uri = global::Android.Net.Uri.Parse(value.AbsoluteUri)
+                    ?? throw new ArgumentException("Invalid video URI.");
+                player.SetMediaItem(MediaItem.FromUri(uri));
+                SetState(VideoPlaybackState.Opening);
+                player.Prepare();
+            }
+            catch (Exception ex) { Fail(ex.Message, ex); }
+        }
+    }
+
+    public VideoPlaybackState State => state;
+    public TimeSpan Position => position;
+    public TimeSpan? Duration => duration;
+    public double BufferingProgress => buffering;
+    public Bitmap? Frame => null;
+    public string RenderingMode => renderingMode;
+    public double Volume
+    {
+        get => volume;
+        set
+        {
+            Verify();
+            if (!double.IsFinite(value) || value is < 0 or > 1) throw new ArgumentOutOfRangeException(nameof(value));
+            if (volume == value) return;
+            volume = value;
+            player.Volume = muted ? 0 : (float)value;
+            Notify();
+        }
+    }
+    public bool IsMuted
+    {
+        get => muted;
+        set
+        {
+            Verify();
+            if (muted == value) return;
+            muted = value;
+            player.Volume = value ? 0 : (float)volume;
+            Notify();
+        }
+    }
+
+    public void Play()
+    {
+        VerifySource();
+        if (state == VideoPlaybackState.Ended)
+        {
+            if (!player.IsCurrentMediaItemSeekable) throw new NotSupportedException("The current source cannot be replayed.");
+            player.SeekTo(0);
+            ended = false;
+        }
+        stopped = false;
+        player.Play();
+    }
+    public void Pause() { VerifySource(); player.Pause(); stopped = false; }
+    public void Stop()
+    {
+        VerifySource();
+        if (!player.IsCurrentMediaItemSeekable) throw new NotSupportedException("The current source cannot be stopped and rewound.");
+        player.Pause();
+        player.SeekTo(0);
+        stopped = true;
+        ended = false;
+        SetPosition(TimeSpan.Zero);
+        SetState(VideoPlaybackState.Stopped);
+    }
+    public void Seek(TimeSpan value)
+    {
+        VerifySource();
+        if (!player.IsCurrentMediaItemSeekable) throw new NotSupportedException("The current source cannot be seeked.");
+        if (value < TimeSpan.Zero || (duration is { } d && value > d)) throw new ArgumentOutOfRangeException(nameof(value));
+        player.SeekTo((long)value.TotalMilliseconds);
+        ended = stopped = false;
+        SetPosition(value);
+        if (state == VideoPlaybackState.Ended) SetState(VideoPlaybackState.Paused);
+    }
+
+    public Control CreateVideoVisual()
+    {
+        Verify();
+        if (visual is not null) throw new InvalidOperationException("The player already has a video visual.");
+        surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        return visual = new AndroidVideoVisual(this);
+    }
+    public void SetVideoStretch(Stretch stretch) { Verify(); if (visual is not null) visual.Stretch = stretch; }
+
+    internal void SetSurface(Surface? surface)
+    {
+        if (disposed) return;
+        player.SetVideoSurface(surface);
+        if (surface is not null)
+        {
+            surfaceError = null;
+            renderingMode = "GPU (OpenGL ES SurfaceTexture)";
+            Notify(nameof(RenderingMode));
+        }
+        else
+        {
+            renderingMode = "OpenGL ES (initializing)";
+            surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+            Notify(nameof(RenderingMode));
+        }
+    }
+    internal void SurfaceFailed(Exception exception)
+    {
+        if (!disposed)
+        {
+            surfaceError = exception;
+            player.Pause();
+            Fail(exception.Message, exception);
+        }
+    }
+
+    private void Tick(object? sender, EventArgs e)
+    {
+        if (disposed || state == VideoPlaybackState.Failed) return;
+        try
+        {
+            if (visual is not null && renderingMode == "OpenGL ES (initializing)" && DateTimeOffset.UtcNow >= surfaceDeadline)
+            {
+                SurfaceFailed(new InvalidOperationException("The Avalonia OpenGL video surface did not initialize within 15 seconds."));
+                return;
+            }
+            if (source is null) return;
+            if (player.PlayerError is { } error) { Fail(error.Message ?? "Android playback failed.", error); return; }
+            SetPosition(TimeSpan.FromMilliseconds(Math.Max(0, player.CurrentPosition)));
+            var milliseconds = player.Duration;
+            SetDuration(milliseconds > 0 ? TimeSpan.FromMilliseconds(milliseconds) : null);
+            SetBuffering(Math.Clamp(player.BufferedPercentage / 100.0, 0, 1));
+            var size = player.VideoSize;
+            if (size is not null)
+                visual?.SetVideoSize(size.Width, size.Height, size.PixelWidthHeightRatio);
+            switch (player.PlaybackState)
+            {
+                case 2:
+                    SetState(VideoPlaybackState.Opening);
+                    break;
+                case 3:
+                    if (!opened) { opened = true; Opened?.Invoke(this, EventArgs.Empty); }
+                    SetState(stopped ? VideoPlaybackState.Stopped : player.IsPlaying ? VideoPlaybackState.Playing : VideoPlaybackState.Paused);
+                    break;
+                case 4:
+                    SetState(VideoPlaybackState.Ended);
+                    if (!ended) { ended = true; Ended?.Invoke(this, EventArgs.Empty); }
+                    break;
+            }
+        }
+        catch (Exception ex) { Fail(ex.Message, ex); }
+    }
+
+    private void Verify() { Dispatcher.UIThread.VerifyAccess(); ObjectDisposedException.ThrowIf(disposed, this); }
+    private void VerifySource() { Verify(); if (source is null || state == VideoPlaybackState.Failed) throw new InvalidOperationException("No playable source is loaded."); }
+    private void Notify([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    private void SetState(VideoPlaybackState value) { if (state != value) { state = value; Notify(nameof(State)); } }
+    private void SetPosition(TimeSpan value) { if (position != value) { position = value; Notify(nameof(Position)); } }
+    private void SetDuration(TimeSpan? value) { if (duration != value) { duration = value; Notify(nameof(Duration)); } }
+    private void SetBuffering(double value) { if (buffering != value) { buffering = value; Notify(nameof(BufferingProgress)); } }
+    private void Fail(string message, Exception? ex) { SetState(VideoPlaybackState.Failed); Error?.Invoke(this, new VideoErrorEventArgs(message, ex)); }
+
+    public void Dispose()
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        if (disposed) return;
+        disposed = true;
+        timer.Stop();
+        visual?.Stop();
+        visual = null;
+        player.ClearVideoSurface();
+        player.Release();
+        player.Dispose();
+    }
+}

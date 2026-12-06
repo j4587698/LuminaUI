@@ -1,0 +1,31 @@
+<lumina:LuminaPage xmlns="https://github.com/avaloniaui"
+                   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                   xmlns:l10n="clr-namespace:LuminaUI.Localization;assembly=LuminaUI"
+                   xmlns:lumina="clr-namespace:LuminaUI.Controls;assembly=LuminaUI"
+                   xmlns:video="clr-namespace:LuminaUI.Video;assembly=LuminaUI.Video"
+                   x:Class="LuminaUI.Demo.Views.VideoShowcasePage"
+                   ShellTitle="{l10n:Loc Sandbox.Nav.Video}"
+                   Padding="8,0,8,8">
+    <Grid RowDefinitions="Auto,*">
+        <StackPanel Name="SourcePanel" Spacing="8" Margin="0,0,0,12">
+            <TextBlock Text="{l10n:Loc Sandbox.Video.Description}" TextWrapping="Wrap" />
+            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                <TextBox Name="Address" PlaceholderText="{l10n:Loc Sandbox.Video.Address}" MinWidth="0" KeyDown="OnAddressKeyDown" />
+                <Button Name="OpenVideo" Grid.Column="1" Content="{l10n:Loc Sandbox.Video.Open}" Click="OnOpenClick" />
+                <Button Grid.Column="2" Content="{l10n:Loc Sandbox.Video.Browse}" Click="OnBrowseClick" />
+            </Grid>
+            <TextBlock Name="RendererStatus" TextWrapping="Wrap" Opacity="0.7" />
+            <TextBlock Name="ErrorStatus" IsVisible="False" TextWrapping="Wrap" Foreground="#E75C62" />
+        </StackPanel>
+        <Grid Grid.Row="1">
+            <video:VideoPlayerControl Name="PlayerControl" />
+            <TextBlock Name="UnsupportedMessage"
+                       IsVisible="False"
+                       Text="{l10n:Loc Sandbox.Video.Unsupported}"
+                       TextWrapping="Wrap"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       Margin="24" />
+        </Grid>
+    </Grid>
+</lumina:LuminaPage>

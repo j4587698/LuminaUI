@@ -699,4 +699,12 @@
   <data name="Sandbox.Nav.Markdown" xml:space="preserve">
     <value>Markdown</value>
   </data>
+  <data name="Sandbox.Nav.Video" xml:space="preserve"><value>视频播放器</value></data>
+  <data name="Sandbox.Video.Description" xml:space="preserve"><value>打开本地视频或输入 HTTP/HTTPS 地址。使用视频上的控制栏，或按 F11 切换全屏。</value></data>
+  <data name="Sandbox.Video.Address" xml:space="preserve"><value>视频地址或文件路径</value></data>
+  <data name="Sandbox.Video.Open" xml:space="preserve"><value>打开</value></data>
+  <data name="Sandbox.Video.Browse" xml:space="preserve"><value>选择文件</value></data>
+  <data name="Sandbox.Video.Unsupported" xml:space="preserve"><value>目前支持 Windows 10 2004 及更高版本、Android，以及安装了 VLC 的 Linux。</value></data>
+  <data name="Sandbox.Video.LocalPathRequired" xml:space="preserve"><value>所选文件没有本地路径。</value></data>
+  <data name="Sandbox.Video.AddressRequired" xml:space="preserve"><value>请输入视频地址或文件路径。</value></data>
 </root>

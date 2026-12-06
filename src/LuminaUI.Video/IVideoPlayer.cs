@@ -1,0 +1,33 @@
+using System.ComponentModel;
+using Avalonia.Media.Imaging;
+
+namespace LuminaUI.Video;
+
+public enum VideoPlaybackState { Empty, Opening, Playing, Paused, Stopped, Ended, Failed }
+
+/// <summary>All members and notifications are confined to the Avalonia UI thread.</summary>
+public interface IVideoPlayer : INotifyPropertyChanged, IDisposable
+{
+    Uri? Source { get; set; }
+    VideoPlaybackState State { get; }
+    TimeSpan Position { get; }
+    TimeSpan? Duration { get; }
+    double BufferingProgress { get; }
+    double Volume { get; set; }
+    bool IsMuted { get; set; }
+    Bitmap? Frame { get; }
+    event EventHandler? FrameChanged;
+    event EventHandler? Opened;
+    event EventHandler? Ended;
+    event EventHandler<VideoErrorEventArgs>? Error;
+    void Play();
+    void Pause();
+    void Stop();
+    void Seek(TimeSpan position);
+}
+
+public sealed class VideoErrorEventArgs(string message, Exception? exception = null) : EventArgs
+{
+    public string Message { get; } = message;
+    public Exception? Exception { get; } = exception;
+}

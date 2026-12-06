@@ -280,8 +280,7 @@
             <Setter Property="Margin" Value="0" />
         </Style>
 
-        <Style Selector="^:headerless /template/ Border#PART_ContentHeader, ^ /template/ Border#PART_ContentHeader[IsVisible=False]">
-            <Setter Property="IsVisible" Value="False" />
+        <Style Selector="^:headerless /template/ Border#PART_ContentHeader">
             <Setter Property="Height" Value="0" />
             <Setter Property="MinHeight" Value="0" />
             <Setter Property="Margin" Value="0" />

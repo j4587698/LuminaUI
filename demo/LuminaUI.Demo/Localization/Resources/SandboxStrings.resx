@@ -699,4 +699,12 @@
   <data name="Sandbox.Nav.Markdown" xml:space="preserve">
     <value>Markdown</value>
   </data>
+  <data name="Sandbox.Nav.Video" xml:space="preserve"><value>Video Player</value></data>
+  <data name="Sandbox.Video.Description" xml:space="preserve"><value>Open a local video or enter an HTTP/HTTPS address. Use the controls over the video, or F11 for fullscreen.</value></data>
+  <data name="Sandbox.Video.Address" xml:space="preserve"><value>Video URL or file path</value></data>
+  <data name="Sandbox.Video.Open" xml:space="preserve"><value>Open</value></data>
+  <data name="Sandbox.Video.Browse" xml:space="preserve"><value>Choose file</value></data>
+  <data name="Sandbox.Video.Unsupported" xml:space="preserve"><value>Video playback is currently available on Windows 10 version 2004 or later, Android, and Linux with VLC installed.</value></data>
+  <data name="Sandbox.Video.LocalPathRequired" xml:space="preserve"><value>The selected file does not have a local path.</value></data>
+  <data name="Sandbox.Video.AddressRequired" xml:space="preserve"><value>Enter a video URL or file path.</value></data>
 </root>

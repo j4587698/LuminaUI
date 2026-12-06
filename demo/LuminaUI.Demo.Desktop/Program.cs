@@ -4,6 +4,11 @@ using Avalonia;
 using LuminaUI.Diagnostics;
 #endif
 using LuminaUI.Demo;
+#if WINDOWS
+using LuminaUI.Video.Windows;
+#else
+using LuminaUI.Video.Linux;
+#endif
 
 namespace LuminaUI.Demo.Desktop;
 
@@ -12,6 +17,19 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+#if WINDOWS
+        if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+        {
+            DemoPlatformServices.CreateVideoPlayer = () => new WindowsVideoPlayer();
+            DemoPlatformServices.GetVideoRenderingMode = player => ((WindowsVideoPlayer)player).RenderingMode;
+        }
+#else
+        if (OperatingSystem.IsLinux())
+        {
+            DemoPlatformServices.CreateVideoPlayer = () => new LinuxVideoPlayer();
+            DemoPlatformServices.GetVideoRenderingMode = player => ((LinuxVideoPlayer)player).RenderingMode;
+        }
+#endif
         try
         {
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <PackageId>LuminaUI.Video.Core</PackageId>
+    <Description>Shared Avalonia video controls and playback interfaces for LuminaUI.Video.</Description>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" />
+    <ProjectReference Include="..\LuminaUI\LuminaUI.csproj" />
+  </ItemGroup>
+</Project>

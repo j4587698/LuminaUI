@@ -9,9 +9,11 @@ using AndroidX.Core.View;
 using Avalonia.Android;
 using LuminaUI.Demo;
 using LuminaUI.Theming;
+using LuminaUI.Video.Android;
+
+[assembly: UsesPermission(global::Android.Manifest.Permission.Internet)]
 
 namespace LuminaUI.Demo.Android;
-
 [Activity(
     Label = "LuminaUI Demo",
     Icon = "@mipmap/appicon",
@@ -24,10 +26,19 @@ public class MainActivity : AvaloniaMainActivity
 {
     protected override void OnCreate(Bundle? savedInstanceState)
     {
+        DemoPlatformServices.CreateVideoPlayer = () => new AndroidVideoPlayer();
+        DemoPlatformServices.GetVideoRenderingMode = player => ((AndroidVideoPlayer)player).RenderingMode;
+        DemoPlatformServices.SetVideoFullscreen = SetVideoFullscreen;
         base.OnCreate(savedInstanceState);
         DemoPlatformServices.ExitApplication = FinishAndRemoveTask;
         LuminaThemeManager.ThemeModeChanged += OnThemeModeChanged;
         ApplySystemBarAppearance();
+    }
+
+    protected override void OnPause()
+    {
+        DemoPlatformServices.PauseVideo?.Invoke();
+        base.OnPause();
     }
 
     public override void OnConfigurationChanged(Configuration newConfig)
@@ -40,7 +51,20 @@ public class MainActivity : AvaloniaMainActivity
     {
         LuminaThemeManager.ThemeModeChanged -= OnThemeModeChanged;
         DemoPlatformServices.ExitApplication = null;
+        DemoPlatformServices.CreateVideoPlayer = null;
+        DemoPlatformServices.GetVideoRenderingMode = null;
+        DemoPlatformServices.SetVideoFullscreen = null;
         base.OnDestroy();
+    }
+
+    private void SetVideoFullscreen(bool fullScreen)
+    {
+        if (Window is not { } window) return;
+        var controller = new WindowInsetsControllerCompat(window, window.DecorView);
+        if (fullScreen)
+            controller.Hide(WindowInsetsCompat.Type.SystemBars());
+        else
+            controller.Show(WindowInsetsCompat.Type.SystemBars());
     }
 
     private void OnThemeModeChanged(object? sender, EventArgs e)

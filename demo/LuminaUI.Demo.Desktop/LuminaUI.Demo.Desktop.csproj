@@ -2,6 +2,7 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
+    <TargetFramework Condition="'$(LuminaDemoPortable)' != 'true' And (('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows'))) Or $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-')))">net11.0-windows10.0.19041.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
@@ -19,5 +20,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LuminaUI.Demo\LuminaUI.Demo.csproj" />
+    <ProjectReference Include="..\..\src\LuminaUI.Video.Windows\LuminaUI.Video.Windows.csproj"
+                      Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'" />
+    <ProjectReference Include="..\..\src\LuminaUI.Video.Linux\LuminaUI.Video.Linux.csproj"
+                      Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == ''" />
   </ItemGroup>
 </Project>

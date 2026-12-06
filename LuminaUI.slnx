@@ -5,7 +5,15 @@
   <Project Path="src/LuminaUI.TreeDataGrid/LuminaUI.TreeDataGrid.csproj" />
   <Project Path="src/LuminaUI.Charts/LuminaUI.Charts.csproj" />
   <Project Path="src/LuminaUI.Markdown/LuminaUI.Markdown.csproj" />
+  <Project Path="src/LuminaUI.Video/LuminaUI.Video.csproj" />
+  <Project Path="src/LuminaUI.Video.Package/LuminaUI.Video.Package.csproj" />
+  <Project Path="src/LuminaUI.Video.Windows/LuminaUI.Video.Windows.csproj" />
+  <Project Path="src/LuminaUI.Video.Android/LuminaUI.Video.Android.csproj" />
+  <Project Path="src/LuminaUI.Video.Linux/LuminaUI.Video.Linux.csproj" />
+  <Project Path="demo/LuminaUI.Video.Demo/LuminaUI.Video.Demo.csproj" />
   <Project Path="tests/LuminaUI.Tests/LuminaUI.Tests.csproj" />
+  <Project Path="tests/LuminaUI.Video.Tests/LuminaUI.Video.Tests.csproj" />
+  <Project Path="tests/LuminaUI.Video.Linux.Tests/LuminaUI.Video.Linux.Tests.csproj" />
   <Project Path="demo/LuminaUI.Demo/LuminaUI.Demo.csproj" />
   <Project Path="demo/LuminaUI.Demo.Desktop/LuminaUI.Demo.Desktop.csproj" />
   <Project Path="demo/LuminaUI.Demo.Browser/LuminaUI.Demo.Browser.csproj" />

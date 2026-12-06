@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net11.0;net11.0-windows10.0.19041.0;net11.0-android</TargetFrameworks>
+    <SupportedOSPlatformVersion Condition="'$(TargetFramework)' == 'net11.0-android'">24</SupportedOSPlatformVersion>
+    <PackageId>LuminaUI.Video</PackageId>
+    <PackageReadmeFile>VIDEO-README.md</PackageReadmeFile>
+    <Description>Avalonia video controls with platform-specific playback backends.</Description>
+    <IsPackable>true</IsPackable>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddPackagePlaceholder</TargetsForTfmSpecificContentInPackage>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="..\LuminaUI.Video\README.md" Pack="true" PackagePath="VIDEO-README.md" />
+    <ProjectReference Include="..\LuminaUI.Video\LuminaUI.Video.csproj" />
+    <ProjectReference Include="..\LuminaUI.Video.Windows\LuminaUI.Video.Windows.csproj"
+                      Condition="'$(TargetFramework)' == 'net11.0-windows10.0.19041.0'" />
+    <ProjectReference Include="..\LuminaUI.Video.Android\LuminaUI.Video.Android.csproj"
+                      Condition="'$(TargetFramework)' == 'net11.0-android'" />
+    <ProjectReference Include="..\LuminaUI.Video.Linux\LuminaUI.Video.Linux.csproj"
+                      Condition="'$(TargetFramework)' == 'net11.0'" />
+  </ItemGroup>
+  <Target Name="AddPackagePlaceholder">
+    <PropertyGroup>
+      <_VideoPackageFramework>$(TargetFramework)</_VideoPackageFramework>
+      <_VideoPackageFramework Condition="'$(TargetFramework)' == 'net11.0-android'">$(TargetFramework)$(TargetPlatformVersion)</_VideoPackageFramework>
+    </PropertyGroup>
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(MSBuildProjectDirectory)\_._">
+        <PackagePath>lib\$(_VideoPackageFramework)\_._</PackagePath>
+      </TfmSpecificPackageFile>
+    </ItemGroup>
+  </Target>
+</Project>
