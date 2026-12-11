@@ -10,64 +10,116 @@ using Windows.Media.Playback;
 
 namespace LuminaUI.Video.Windows;
 
-// A single in-flight update owns the imported texture until the compositor has released it.
-internal sealed class GpuVideoSurface(Visual host, ID3D11Device device, ID3D11DeviceContext context,
-    Action ready, Action retryFrame, Action<Exception> failed)
+// Ping-pong double-buffered shared D3D11 textures allow the player to prepare the next frame
+// while the Avalonia compositor is still presenting the previous one, without unbounded queueing.
+internal sealed class GpuVideoSurface(
+    Visual host,
+    Func<long, (ID3D11Device Device, ID3D11DeviceContext Context)?> acquireDeviceForLuid,
+    Action ready,
+    Action retryFrame,
+    Action frameCompleted,
+    Action<Exception> failed)
 {
     private const string HandleType = KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle;
+    private const int SlotCount = 2;
+
+    private sealed class SharedSlot(ID3D11Texture2D shared, IDXGIKeyedMutex mutex, ICompositionImportedGpuImage imported)
+    {
+        public ID3D11Texture2D Shared { get; } = shared;
+        public IDXGIKeyedMutex Mutex { get; } = mutex;
+        public ICompositionImportedGpuImage Imported { get; } = imported;
+        public Task InFlight { get; set; } = Task.CompletedTask;
+        public bool Busy { get; set; }
+
+        public async Task DisposeAsync()
+        {
+            try { await InFlight; }
+            catch { }
+
+            try { await Imported.DisposeAsync(); }
+            finally
+            {
+                Mutex.Dispose();
+                Shared.Dispose();
+            }
+        }
+    }
+
+    private ID3D11Device? device;
+    private ID3D11DeviceContext? context;
+    private Compositor? compositor;
     private ICompositionGpuInterop? interop;
     private CompositionSurfaceVisual? visual;
     private CompositionDrawingSurface? drawing;
-    private ICompositionImportedGpuImage? imported;
-    private ID3D11Texture2D? target, shared;
-    private IDXGIKeyedMutex? mutex;
+    private ID3D11Texture2D? target;
     private IDirect3DSurface? surface;
+    private readonly SharedSlot?[] slots = new SharedSlot?[SlotCount];
+    private Task initOperation = Task.CompletedTask;
+    private Task lifecycleOperation = Task.CompletedTask;
     private Size layout;
     private Stretch stretch = Stretch.Uniform;
     private uint width, height;
     private int generation;
-    private bool busy, closed;
+    private int nextSlotIndex;
+    private bool reallocating, closed;
+
     public bool IsReady { get; private set; }
-    public bool CanSubmit => IsReady && !busy && !closed;
+    public bool CanSubmit => IsReady && !closed && !reallocating && (target is null || HasIdleSlot());
 
     [DllImport("d3d11.dll", ExactSpelling = true)]
     private static extern int CreateDirect3D11SurfaceFromDXGISurface(IntPtr source, out IntPtr surface);
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int MutexMethod(IntPtr self, ulong key, uint milliseconds);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int ReleaseMethod(IntPtr self, ulong key);
+    private static unsafe int AcquireKeyedMutexSync(nint native, ulong key, uint milliseconds)
+    {
+        var vtable = *(nint**)native;
+        return ((delegate* unmanaged[Stdcall]<nint, ulong, uint, int>)vtable[8])(native, key, milliseconds);
+    }
 
-    public async void Initialize()
+    private static unsafe int ReleaseKeyedMutexSync(nint native, ulong key)
+    {
+        var vtable = *(nint**)native;
+        return ((delegate* unmanaged[Stdcall]<nint, ulong, int>)vtable[9])(native, key);
+    }
+
+    public void Initialize()
+    {
+        initOperation = InitializeCoreAsync();
+    }
+
+    private async Task InitializeCoreAsync()
     {
         try
         {
             var composition = ElementComposition.GetElementVisual(host)
                 ?? throw new NotSupportedException("The video control has no composition visual.");
-            var candidate = await composition.Compositor.TryGetCompositionGpuInterop()
+            var targetCompositor = composition.Compositor;
+            var candidate = await targetCompositor.TryGetCompositionGpuInterop()
                 ?? throw new NotSupportedException("The renderer does not support GPU interop.");
             if (closed) return;
             if (!candidate.SupportedImageHandleTypes.Contains(HandleType) ||
                 !candidate.GetSynchronizationCapabilities(HandleType).HasFlag(CompositionGpuImportedImageSynchronizationCapabilities.KeyedMutex))
                 throw new NotSupportedException("The renderer does not support D3D11 keyed-mutex shared textures.");
-            using (var dxgiDevice = device.QueryInterface<IDXGIDevice>())
-            {
-                dxgiDevice.GetAdapter(out var adapter).CheckError();
-                using (adapter)
-                {
-                    if (candidate.DeviceLuid is not { Length: 8 } luid)
-                        throw new NotSupportedException("The compositor did not identify its graphics adapter.");
-                    if (BitConverter.ToInt64(luid, 0) != adapter.Description.Luid)
-                        throw new NotSupportedException("The player and compositor use different graphics adapters.");
-                }
-            }
+            if (candidate.DeviceLuid is not { Length: 8 } luid)
+                throw new NotSupportedException("The compositor did not identify its graphics adapter.");
+
+            var targetLuid = BitConverter.ToInt64(luid, 0);
+            var matched = acquireDeviceForLuid(targetLuid)
+                ?? throw new NotSupportedException("The player could not create a D3D11 device on the compositor's graphics adapter.");
+            if (closed) return;
+
+            device = matched.Device;
+            context = matched.Context;
+            compositor = targetCompositor;
             interop = candidate;
-            visual = composition.Compositor.CreateSurfaceVisual();
+            visual = targetCompositor.CreateSurfaceVisual();
             ElementComposition.SetElementChildVisual(host, visual);
             IsReady = true;
             ready();
         }
-        catch (Exception ex) { if (!closed) failed(ex); }
+        catch (Exception ex)
+        {
+            if (!closed) failed(ex);
+        }
     }
 
     public void SetLayout(Size size, Stretch value)
@@ -87,123 +139,295 @@ internal sealed class GpuVideoSurface(Visual host, ID3D11Device device, ID3D11De
             (float)((layout.Height - size.Height) / 2 + size.Height), 0);
     }
 
-    public async void Submit(MediaPlayer player, uint newWidth, uint newHeight)
+    public void Submit(MediaPlayer player, uint newWidth, uint newHeight)
     {
         if (!CanSubmit || newWidth == 0 || newHeight == 0) return;
-        busy = true;
         var current = generation;
+        if (target is null || width != newWidth || height != newHeight)
+        {
+            reallocating = true;
+            lifecycleOperation = ReallocateAndSubmitAsync(player, newWidth, newHeight, current);
+            return;
+        }
+
         try
         {
-            if (target is null || width != newWidth || height != newHeight)
-            {
-                await ReleaseFrames();
-                if (closed || current != generation) return;
-                width = newWidth;
-                height = newHeight;
-                var desc = new Texture2DDescription
-                {
-                    Width = width, Height = height, MipLevels = 1, ArraySize = 1,
-                    Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
-                    Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
-                };
-                target = device.CreateTexture2D(desc);
-                using (var dxgi = target.QueryInterface<IDXGISurface>())
-                {
-                    Marshal.ThrowExceptionForHR(CreateDirect3D11SurfaceFromDXGISurface(dxgi.NativePointer, out var ptr));
-                    try { surface = WinRT.MarshalInterface<IDirect3DSurface>.FromAbi(ptr); }
-                    finally { Marshal.Release(ptr); }
-                }
-                desc.MiscFlags = ResourceOptionFlags.SharedKeyedMutex;
-                shared = device.CreateTexture2D(desc);
-                mutex = shared.QueryInterface<IDXGIKeyedMutex>();
-                using (var resource = shared.QueryInterface<IDXGIResource>())
-                    imported = interop!.ImportImage(new PlatformHandle(resource.SharedHandle, HandleType),
-                        new PlatformGraphicsExternalImageProperties
-                        {
-                            Width = checked((int)width), Height = checked((int)height),
-                            Format = PlatformGraphicsExternalImageFormat.B8G8R8A8UNorm
-                        });
-                await imported.ImportCompleted;
-                if (closed || current != generation) return;
-                drawing = ElementComposition.GetElementVisual(host)!.Compositor.CreateDrawingSurface();
-                visual!.Surface = drawing;
-                Resize();
-            }
-            var native = mutex!.NativePointer;
-            var table = Marshal.ReadIntPtr(native);
-            var acquire = Marshal.GetDelegateForFunctionPointer<MutexMethod>(Marshal.ReadIntPtr(table, 8 * IntPtr.Size));
-            var release = Marshal.GetDelegateForFunctionPointer<ReleaseMethod>(Marshal.ReadIntPtr(table, 9 * IntPtr.Size));
-            var result = acquire(native, 0, 0);
-            if (result == 0x102) { retryFrame(); return; }
-            if (result != 0) throw new InvalidOperationException($"D3D11 AcquireSync failed: 0x{result:X8}.");
-            var key = 0UL;
-            try
-            {
-                player.CopyFrameToVideoSurface(surface!);
-                context.CopyResource(shared!, target!);
-                context.Flush();
-                key = 1;
-            }
-            finally
-            {
-                var hr = release(native, key);
-                if (hr != 0) throw new InvalidOperationException($"D3D11 ReleaseSync failed: 0x{hr:X8}.");
-            }
-            await drawing!.UpdateWithKeyedMutexAsync(imported!, 1, 0);
+            SubmitIntoAvailableSlot(player, current);
         }
-        catch (Exception ex) { if (!closed && current == generation) { IsReady = false; failed(ex); } }
+        catch (Exception ex)
+        {
+            if (!closed && current == generation)
+            {
+                IsReady = false;
+                failed(ex);
+                lifecycleOperation = ReleaseFramesAsync();
+            }
+        }
+    }
+
+    private async Task ReallocateAndSubmitAsync(MediaPlayer player, uint newWidth, uint newHeight, int current)
+    {
+        try
+        {
+            await ReleaseFramesAsync();
+            if (closed || current != generation) return;
+
+            width = newWidth;
+            height = newHeight;
+            var desc = new Texture2DDescription
+            {
+                Width = width, Height = height, MipLevels = 1, ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
+            };
+            target = device!.CreateTexture2D(desc);
+            using (var dxgi = target.QueryInterface<IDXGISurface>())
+            {
+                Marshal.ThrowExceptionForHR(CreateDirect3D11SurfaceFromDXGISurface(dxgi.NativePointer, out var ptr));
+                try { surface = WinRT.MarshalInterface<IDirect3DSurface>.FromAbi(ptr); }
+                finally { Marshal.Release(ptr); }
+            }
+
+            desc.MiscFlags = ResourceOptionFlags.SharedKeyedMutex;
+            var imageProps = new PlatformGraphicsExternalImageProperties
+            {
+                Width = checked((int)width),
+                Height = checked((int)height),
+                Format = PlatformGraphicsExternalImageFormat.B8G8R8A8UNorm
+            };
+
+            var importTasks = new Task[SlotCount];
+            for (int i = 0; i < SlotCount; i++)
+            {
+                var shared = device.CreateTexture2D(desc);
+                IDXGIKeyedMutex? mutex = null;
+                try
+                {
+                    mutex = shared.QueryInterface<IDXGIKeyedMutex>();
+                    using var resource = shared.QueryInterface<IDXGIResource>();
+                    var imported = interop!.ImportImage(new PlatformHandle(resource.SharedHandle, HandleType), imageProps);
+                    slots[i] = new SharedSlot(shared, mutex, imported);
+                    importTasks[i] = imported.ImportCompleted;
+                }
+                catch
+                {
+                    mutex?.Dispose();
+                    shared.Dispose();
+                    throw;
+                }
+            }
+
+            await Task.WhenAll(importTasks);
+            if (closed || current != generation)
+            {
+                await ReleaseFramesAsync();
+                return;
+            }
+
+            drawing = compositor!.CreateDrawingSurface();
+            visual!.Surface = drawing;
+            nextSlotIndex = 0;
+            Resize();
+            reallocating = false;
+
+            SubmitIntoAvailableSlot(player, current);
+        }
+        catch (Exception ex)
+        {
+            reallocating = false;
+            if (!closed && current == generation)
+            {
+                IsReady = false;
+                failed(ex);
+            }
+            try { await ReleaseFramesAsync(); }
+            catch (Exception cleanupEx) { failed(cleanupEx); }
+        }
         finally
         {
-            if (closed || current != generation || !IsReady)
+            reallocating = false;
+        }
+    }
+
+    private void SubmitIntoAvailableSlot(MediaPlayer player, int current)
+    {
+        if (closed || current != generation || !IsReady || surface is null || target is null || drawing is null)
+            return;
+
+        SharedSlot? acquiredSlot = null;
+        int acquiredIndex = -1;
+
+        for (int attempt = 0; attempt < SlotCount; attempt++)
+        {
+            int idx = (nextSlotIndex + attempt) % SlotCount;
+            var candidate = slots[idx];
+            if (candidate is null || candidate.Busy) continue;
+
+            var hr = AcquireKeyedMutexSync(candidate.Mutex.NativePointer, 0, 0);
+            if (hr == 0)
             {
-                try { await ReleaseFrames(); }
+                acquiredSlot = candidate;
+                acquiredIndex = idx;
+                break;
+            }
+            if (hr != 0x102)
+                throw new InvalidOperationException($"D3D11 AcquireSync failed: 0x{hr:X8}.");
+        }
+
+        if (acquiredSlot is null)
+        {
+            retryFrame();
+            return;
+        }
+
+        var key = 0UL;
+        Exception? innerError = null;
+        try
+        {
+            player.CopyFrameToVideoSurface(surface);
+            context!.CopyResource(acquiredSlot.Shared, target);
+            context.Flush();
+            key = 1;
+        }
+        catch (Exception ex)
+        {
+            innerError = ex;
+            throw;
+        }
+        finally
+        {
+            var hr = ReleaseKeyedMutexSync(acquiredSlot.Mutex.NativePointer, key);
+            if (hr != 0 && innerError is null)
+                throw new InvalidOperationException($"D3D11 ReleaseSync failed: 0x{hr:X8}.");
+        }
+
+        acquiredSlot.Busy = true;
+        nextSlotIndex = (acquiredIndex + 1) % SlotCount;
+        acquiredSlot.InFlight = HandOffSlotAsync(acquiredSlot, drawing, current);
+    }
+
+    private async Task HandOffSlotAsync(SharedSlot slot, CompositionDrawingSurface targetDrawing, int current)
+    {
+        var completedNormally = false;
+        try
+        {
+            await targetDrawing.UpdateWithKeyedMutexAsync(slot.Imported, 1, 0);
+            completedNormally = true;
+        }
+        catch (Exception ex)
+        {
+            if (!closed && current == generation)
+            {
+                IsReady = false;
+                failed(ex);
+            }
+        }
+        finally
+        {
+            slot.Busy = false;
+            if ((closed || current != generation || !IsReady) && !AnySlotBusy() && !reallocating)
+            {
+                try { await ReleaseFramesAsync(); }
                 catch (Exception ex) { failed(ex); }
             }
-            busy = false;
         }
+
+        if (completedNormally && !closed && current == generation && IsReady)
+            frameCompleted();
+    }
+
+    private bool HasIdleSlot()
+    {
+        for (int i = 0; i < SlotCount; i++)
+        {
+            if (slots[i] is { Busy: false })
+                return true;
+        }
+        return false;
+    }
+
+    private bool AnySlotBusy()
+    {
+        for (int i = 0; i < SlotCount; i++)
+        {
+            if (slots[i] is { Busy: true })
+                return true;
+        }
+        return false;
     }
 
     public void Reset()
     {
         generation++;
         if (visual is not null) visual.Surface = null;
-        if (!busy) Cleanup();
+        if (!reallocating && !AnySlotBusy())
+            lifecycleOperation = CleanupCoreAsync();
     }
 
-    public void Close()
+    public Task CloseAsync()
     {
-        if (closed) return;
+        if (closed) return lifecycleOperation;
         closed = true;
         IsReady = false;
+        generation++;
         ElementComposition.SetElementChildVisual(host, null);
-        Reset();
+        if (visual is not null) visual.Surface = null;
+        return lifecycleOperation = CloseAfterPendingAsync(initOperation, lifecycleOperation);
     }
 
-    private async void Cleanup()
+    public void Close() => _ = CloseAsync();
+
+    private async Task CloseAfterPendingAsync(Task pendingInit, Task pendingLifecycle)
     {
-        busy = true;
-        try { await ReleaseFrames(); }
+        try { await pendingInit; }
         catch (Exception ex) { failed(ex); }
-        finally { busy = false; }
+
+        try { await pendingLifecycle; }
+        catch (Exception ex) { failed(ex); }
+
+        try { await ReleaseFramesAsync(); }
+        catch (Exception ex) { failed(ex); }
     }
 
-    private async Task ReleaseFrames()
+    private async Task CleanupCoreAsync()
+    {
+        reallocating = true;
+        try { await ReleaseFramesAsync(); }
+        catch (Exception ex) { failed(ex); }
+        finally { reallocating = false; }
+    }
+
+    private async Task ReleaseFramesAsync()
     {
         if (visual is not null) visual.Surface = null;
-        drawing?.Dispose();
+        var oldDrawing = drawing;
         drawing = null;
+        var oldSurface = surface;
+        surface = null;
+        var oldTarget = target;
+        target = null;
+        width = height = 0;
+
+        var oldSlots = new SharedSlot?[SlotCount];
+        for (int i = 0; i < SlotCount; i++)
+        {
+            oldSlots[i] = slots[i];
+            slots[i] = null;
+        }
+
         try
         {
-            if (imported is not null) await imported.DisposeAsync();
+            for (int i = 0; i < SlotCount; i++)
+            {
+                if (oldSlots[i] is { } slot)
+                    await slot.DisposeAsync();
+            }
         }
         finally
         {
-            imported = null;
-            surface?.Dispose(); surface = null;
-            mutex?.Dispose(); mutex = null;
-            shared?.Dispose(); shared = null;
-            target?.Dispose(); target = null;
-            width = height = 0;
+            oldDrawing?.Dispose();
+            oldSurface?.Dispose();
+            oldTarget?.Dispose();
         }
     }
 }

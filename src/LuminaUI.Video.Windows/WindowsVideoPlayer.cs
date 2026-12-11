@@ -2,8 +2,8 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Avalonia;
-using Avalonia.Media.Imaging;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using Vortice.Direct3D;
@@ -18,9 +18,10 @@ namespace LuminaUI.Video.Windows;
 /// <summary>Windows MediaPlayer frame server. Create, use, and dispose on the Avalonia UI thread.</summary>
 public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
 {
-    private readonly ID3D11Device device;
-    private readonly ID3D11DeviceContext context;
     private readonly DispatcherTimer timer;
+    private ID3D11Device device;
+    private ID3D11DeviceContext context;
+    private long deviceLuid;
     private MediaPlayer? player;
     private MediaSource? mediaSource;
     private ID3D11Texture2D? target, staging;
@@ -35,7 +36,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     private double buffering;
     private double volume = 1;
     private bool muted, disposed, opened, stopped;
-    private int available, generation;
+    private int available, framePumpScheduled, generation;
 
     [DllImport("d3d11.dll", ExactSpelling = true)]
     private static extern int CreateDirect3D11SurfaceFromDXGISurface(IntPtr dxgiSurface, out IntPtr graphicsSurface);
@@ -43,11 +44,9 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     public WindowsVideoPlayer()
     {
         Dispatcher.UIThread.VerifyAccess();
-        D3D11.D3D11CreateDevice(null, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
-            null!, out device, out _, out context).CheckError();
-        timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
+        (device, context, deviceLuid) = CreateDevice(adapter: null);
+        timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         timer.Tick += Tick;
-        timer.Start();
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -69,7 +68,12 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
             SetPosition(TimeSpan.Zero);
             SetDuration(null);
             SetBuffering(0);
-            if (value is null) { SetState(VideoPlaybackState.Empty); return; }
+            if (value is null)
+            {
+                SetState(VideoPlaybackState.Empty);
+                UpdateTimerState();
+                return;
+            }
             try
             {
                 if (!value.IsAbsoluteUri || !(value.IsFile || value.Scheme == Uri.UriSchemeHttp || value.Scheme == Uri.UriSchemeHttps))
@@ -78,9 +82,29 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
                     throw new FileNotFoundException("Video file does not exist.", value.LocalPath);
                 var current = Interlocked.Increment(ref generation);
                 player = new MediaPlayer { IsVideoFrameServerEnabled = true, Volume = volume, IsMuted = muted };
-                player.VideoFrameAvailable += (_, _) => { if (Volatile.Read(ref generation) == current) Interlocked.Exchange(ref available, 1); };
-                player.MediaOpened += (_, _) => Post(current, () => { opened = true; SetState(VideoPlaybackState.Paused); Opened?.Invoke(this, EventArgs.Empty); });
-                player.MediaEnded += (_, _) => Post(current, () => { SetState(VideoPlaybackState.Ended); Ended?.Invoke(this, EventArgs.Empty); });
+                player.VideoFrameAvailable += (_, _) =>
+                {
+                    if (Volatile.Read(ref generation) != current) return;
+                    Interlocked.Exchange(ref available, 1);
+                    ScheduleFramePump();
+                };
+                player.MediaOpened += (_, _) => Post(current, () =>
+                {
+                    opened = true;
+                    SetState(VideoPlaybackState.Paused);
+                    SyncPlaybackSession();
+                    Opened?.Invoke(this, EventArgs.Empty);
+                    Notify(nameof(CanPause));
+                    Notify(nameof(CanSeek));
+                    UpdateTimerState();
+                });
+                player.MediaEnded += (_, _) => Post(current, () =>
+                {
+                    SyncPlaybackSession();
+                    SetState(VideoPlaybackState.Ended);
+                    UpdateTimerState();
+                    Ended?.Invoke(this, EventArgs.Empty);
+                });
                 player.MediaFailed += (_, e) =>
                 {
                     var message = e.ErrorMessage;
@@ -90,6 +114,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
                 mediaSource = MediaSource.CreateFromUri(value);
                 SetState(VideoPlaybackState.Opening);
                 player.Source = mediaSource;
+                UpdateTimerState();
             }
             catch (Exception ex) { Fail(ex.Message, ex); }
         }
@@ -100,6 +125,8 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     public TimeSpan? Duration => duration;
     public double BufferingProgress => buffering;
     public Bitmap? Frame => bitmap;
+    public bool CanPause => player is not null && opened && player.PlaybackSession.CanPause;
+    public bool CanSeek => player is not null && opened && player.PlaybackSession.CanSeek;
     /// <summary>Active frame-transfer path and, when applicable, the reason for CPU fallback.</summary>
     public string RenderingMode => renderingMode;
     public double Volume
@@ -133,8 +160,20 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         }
         p.Play();
         stopped = false;
+        timer.Start();
     }
-    public void Pause() { Verify(); var p = RequirePlayer(); if (!p.PlaybackSession.CanPause) throw new NotSupportedException("The current source cannot be paused."); p.Pause(); stopped = false; }
+
+    public void Pause()
+    {
+        Verify();
+        var p = RequirePlayer();
+        if (!p.PlaybackSession.CanPause) throw new NotSupportedException("The current source cannot be paused.");
+        p.Pause();
+        stopped = false;
+        SyncPlaybackSession();
+        UpdateTimerState();
+    }
+
     public void Stop()
     {
         Verify();
@@ -145,7 +184,9 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         stopped = true;
         SetPosition(TimeSpan.Zero);
         SetState(VideoPlaybackState.Stopped);
+        UpdateTimerState();
     }
+
     public void Seek(TimeSpan value)
     {
         Verify();
@@ -156,6 +197,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         stopped = false;
         if (state == VideoPlaybackState.Ended) SetState(VideoPlaybackState.Paused);
         SetPosition(value);
+        UpdateTimerState();
     }
 
     private MediaPlayer RequirePlayer() => player ?? throw new InvalidOperationException("No playable source is loaded.");
@@ -167,36 +209,90 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     private void SetDuration(TimeSpan? value) { if (duration == value) return; duration = value; Notify(nameof(Duration)); }
     private void SetBuffering(double value) { if (buffering == value) return; buffering = value; Notify(nameof(BufferingProgress)); }
     private void Post(int current, Action action) => Dispatcher.UIThread.Post(() => { if (!disposed && generation == current) action(); });
+
     private void Fail(string message, Exception? ex)
     {
         SetState(VideoPlaybackState.Failed);
+        UpdateTimerState();
         Error?.Invoke(this, new VideoErrorEventArgs(string.IsNullOrWhiteSpace(message) ? "Windows media playback failed." : message, ex));
+    }
+
+    private void UpdateTimerState()
+    {
+        if (disposed || player is null || state is VideoPlaybackState.Empty or VideoPlaybackState.Failed or VideoPlaybackState.Ended or VideoPlaybackState.Stopped)
+        {
+            timer.Stop();
+            return;
+        }
+
+        if (state is VideoPlaybackState.Opening or VideoPlaybackState.Playing ||
+            (opened && player.PlaybackSession.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening))
+        {
+            timer.Start();
+        }
+        else
+        {
+            timer.Stop();
+        }
     }
 
     private void Tick(object? sender, EventArgs e)
     {
+        if (disposed || player is null || state == VideoPlaybackState.Failed)
+        {
+            timer.Stop();
+            return;
+        }
+
+        try
+        {
+            SyncPlaybackSession();
+            if (Volatile.Read(ref available) != 0)
+                PumpFrame();
+            UpdateTimerState();
+        }
+        catch (Exception ex) { Fail(ex.Message, ex); }
+    }
+
+    private void SyncPlaybackSession()
+    {
         if (player is null || state == VideoPlaybackState.Failed) return;
+        var session = player.PlaybackSession;
+        SetPosition(session.Position);
+        SetDuration(session.NaturalDuration > TimeSpan.Zero ? session.NaturalDuration : null);
+        if (opened) SetBuffering(session.BufferingProgress);
+        if (opened && state != VideoPlaybackState.Ended)
+            SetState(stopped ? VideoPlaybackState.Stopped : session.PlaybackState switch
+            {
+                MediaPlaybackState.Playing => VideoPlaybackState.Playing,
+                MediaPlaybackState.Paused => VideoPlaybackState.Paused,
+                MediaPlaybackState.Buffering => VideoPlaybackState.Opening,
+                _ => state
+            });
+    }
+
+    private void ScheduleFramePump()
+    {
+        if (Interlocked.Exchange(ref framePumpScheduled, 1) == 0)
+            Dispatcher.UIThread.Post(PumpFrame, DispatcherPriority.Render);
+    }
+
+    private void PumpFrame()
+    {
+        Interlocked.Exchange(ref framePumpScheduled, 0);
+        if (disposed || player is null || state == VideoPlaybackState.Failed) return;
         try
         {
             var session = player.PlaybackSession;
-            SetPosition(session.Position);
-            SetDuration(session.NaturalDuration > TimeSpan.Zero ? session.NaturalDuration : null);
-            if (opened) SetBuffering(session.BufferingProgress);
-            if (opened && state != VideoPlaybackState.Ended)
-                SetState(stopped ? VideoPlaybackState.Stopped : session.PlaybackState switch
-                {
-                    MediaPlaybackState.Playing => VideoPlaybackState.Playing,
-                    MediaPlaybackState.Paused => VideoPlaybackState.Paused,
-                    MediaPlaybackState.Buffering => VideoPlaybackState.Opening,
-                    _ => state
-                });
             if (gpu is { IsReady: true } gpuSurface)
             {
                 if (gpuSurface.CanSubmit && Interlocked.Exchange(ref available, 0) != 0)
                     gpuSurface.Submit(player, session.NaturalVideoWidth, session.NaturalVideoHeight);
             }
             else if (Interlocked.Exchange(ref available, 0) != 0)
+            {
                 CopyFrame(session.NaturalVideoWidth, session.NaturalVideoHeight);
+            }
         }
         catch (Exception ex) { Fail(ex.Message, ex); }
     }
@@ -231,11 +327,69 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         try
         {
             using var fb = bitmap.Lock();
-            for (int y = 0; y < height; y++)
-                Buffer.MemoryCopy((byte*)mapped.DataPointer + y * mapped.RowPitch, (byte*)fb.Address + y * fb.RowBytes, fb.RowBytes, width * 4);
+            if (mapped.RowPitch == fb.RowBytes)
+            {
+                var totalBytes = (long)fb.RowBytes * height;
+                Buffer.MemoryCopy((void*)mapped.DataPointer, (void*)fb.Address, totalBytes, totalBytes);
+            }
+            else
+            {
+                for (int y = 0; y < height; y++)
+                    Buffer.MemoryCopy((byte*)mapped.DataPointer + y * mapped.RowPitch, (byte*)fb.Address + y * fb.RowBytes, fb.RowBytes, width * 4);
+            }
         }
         finally { context.Unmap(staging!, 0); }
         FrameChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private (ID3D11Device Device, ID3D11DeviceContext Context)? AcquireDeviceForLuid(long targetLuid)
+    {
+        if (disposed) return null;
+        if (deviceLuid == targetLuid)
+            return (device, context);
+
+        using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+        for (uint i = 0; factory.EnumAdapters1(i, out var adapter).Success; i++)
+        {
+            using (adapter)
+            {
+                if (adapter.Description1.Luid != targetLuid) continue;
+                var (nextDevice, nextContext, nextLuid) = CreateDevice(adapter);
+                ReleaseFrames();
+                var oldContext = context;
+                var oldDevice = device;
+                device = nextDevice;
+                context = nextContext;
+                deviceLuid = nextLuid;
+                oldContext.Dispose();
+                oldDevice.Dispose();
+                return (device, context);
+            }
+        }
+
+        return null;
+    }
+
+    private static (ID3D11Device Device, ID3D11DeviceContext Context, long Luid) CreateDevice(IDXGIAdapter? adapter)
+    {
+        var driverType = adapter is null ? DriverType.Hardware : DriverType.Unknown;
+        D3D11.D3D11CreateDevice(adapter, driverType, DeviceCreationFlags.BgraSupport,
+            null!, out var createdDevice, out _, out var createdContext).CheckError();
+        try
+        {
+            using var dxgiDevice = createdDevice.QueryInterface<IDXGIDevice>();
+            dxgiDevice.GetAdapter(out var resolvedAdapter).CheckError();
+            using (resolvedAdapter)
+            {
+                return (createdDevice, createdContext, resolvedAdapter.Description.Luid);
+            }
+        }
+        catch
+        {
+            createdContext.Dispose();
+            createdDevice.Dispose();
+            throw;
+        }
     }
 
     private void ReleaseFrames()
@@ -247,6 +401,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         Notify(nameof(Frame));
         FrameChanged?.Invoke(this, EventArgs.Empty);
     }
+
     private void ReleaseSource()
     {
         Interlocked.Increment(ref generation);
@@ -256,7 +411,10 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         player?.Dispose(); player = null;
         mediaSource?.Dispose(); mediaSource = null;
         ReleaseFrames();
+        Notify(nameof(CanPause));
+        Notify(nameof(CanSeek));
     }
+
     public void Dispose()
     {
         Dispatcher.UIThread.VerifyAccess();
@@ -264,10 +422,30 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         disposed = true;
         timer.Stop();
         timer.Tick -= Tick;
-        DetachVideoSurface();
+        var closeTask = DetachVideoSurfaceCore();
         ReleaseSource();
-        context.Dispose();
-        device.Dispose();
+        var oldContext = context;
+        var oldDevice = device;
+        if (closeTask.IsCompleted)
+        {
+            oldContext.Dispose();
+            oldDevice.Dispose();
+        }
+        else
+        {
+            _ = DisposeDeviceAfterAsync(closeTask, oldContext, oldDevice);
+        }
+    }
+
+    private static async Task DisposeDeviceAfterAsync(Task closeTask, ID3D11DeviceContext oldContext, ID3D11Device oldDevice)
+    {
+        try { await closeTask; }
+        catch (Exception ex) { System.Diagnostics.Trace.TraceError("GPU video shutdown failed: {0}", ex); }
+        finally
+        {
+            oldContext.Dispose();
+            oldDevice.Dispose();
+        }
     }
 
     public void AttachVideoSurface(Visual host)
@@ -275,15 +453,28 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         Verify();
         DetachVideoSurface();
         GpuVideoSurface? next = null;
-        next = new GpuVideoSurface(host, device, context,
+        next = new GpuVideoSurface(host, AcquireDeviceForLuid,
             () =>
             {
                 if (disposed || !ReferenceEquals(gpu, next)) return;
                 ReleaseFrames();
                 SetRenderingMode("GPU (D3D11 shared texture)");
                 Interlocked.Exchange(ref available, 1);
+                ScheduleFramePump();
             },
-            () => Interlocked.Exchange(ref available, 1),
+            () =>
+            {
+                if (disposed || !ReferenceEquals(gpu, next)) return;
+                Interlocked.Exchange(ref available, 1);
+                if (Interlocked.Exchange(ref framePumpScheduled, 1) == 0)
+                    Dispatcher.UIThread.Post(PumpFrame, DispatcherPriority.Background);
+            },
+            () =>
+            {
+                if (disposed || !ReferenceEquals(gpu, next)) return;
+                if (Volatile.Read(ref available) != 0)
+                    ScheduleFramePump();
+            },
             ex =>
             {
                 if (disposed || !ReferenceEquals(gpu, next))
@@ -295,6 +486,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
                 next!.Close();
                 SetRenderingMode($"CPU fallback: {ex.Message}");
                 Interlocked.Exchange(ref available, 1);
+                ScheduleFramePump();
             });
         gpu = next;
         SetRenderingMode("CPU (initializing GPU interop)");
@@ -303,11 +495,14 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
 
     public void UpdateVideoSurfaceLayout(Size size, Stretch stretch) => gpu?.SetLayout(size, stretch);
 
-    public void DetachVideoSurface()
+    public void DetachVideoSurface() => _ = DetachVideoSurfaceCore();
+
+    private Task DetachVideoSurfaceCore()
     {
         var old = gpu;
         gpu = null;
-        old?.Close();
+        var closeTask = old?.CloseAsync() ?? Task.CompletedTask;
         if (!disposed) SetRenderingMode("CPU (no video surface attached)");
+        return closeTask;
     }
 }
