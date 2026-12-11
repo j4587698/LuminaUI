@@ -949,13 +949,15 @@ public class VideoPlayerControl : TemplatedControl
             return;
         }
 
-        button.Content = new PathIcon
+        var icon = new PathIcon
         {
             Data = geometry,
             Width = width,
             Height = height,
             Margin = margin,
         };
+        icon[!TemplatedControl.ForegroundProperty] = button[!TemplatedControl.ForegroundProperty];
+        button.Content = icon;
         ToolTip.SetTip(button, label);
         AutomationProperties.SetName(button, label);
     }

@@ -65,6 +65,7 @@
                     <ContentPresenter Name="PART_ContentPresenter"
                                       Content="{TemplateBinding Content}"
                                       ContentTemplate="{TemplateBinding ContentTemplate}"
+                                      Foreground="{TemplateBinding Foreground}"
                                       HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                       VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
                 </Border>
@@ -128,6 +129,7 @@
                         CornerRadius="{TemplateBinding CornerRadius}"
                         BoxShadow="0 8 24 0 #66000000">
                     <ContentPresenter Content="{TemplateBinding Content}"
+                                      Foreground="{TemplateBinding Foreground}"
                                       HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                       VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
                 </Border>
@@ -154,6 +156,7 @@
         <Setter Property="Foreground" Value="{DynamicResource LuminaVideoForegroundBrush}" />
         <Setter Property="Template">
             <ControlTemplate>
+                <ThemeVariantScope RequestedThemeVariant="Dark">
                 <Grid Name="PART_Surface"
                       Background="{TemplateBinding Background}"
                       ClipToBounds="True">
@@ -352,6 +355,7 @@
                         </Grid>
                     </Border>
                 </Grid>
+                </ThemeVariantScope>
             </ControlTemplate>
         </Setter>
     </ControlTheme>
