@@ -538,6 +538,63 @@ public class VideoPlayerControlTests
         Assert.True(player.Disposed);
     }
 
+    [AvaloniaFact]
+    public void RewindForwardLoopSpeedAndCenterOverlayOperatePlayer()
+    {
+        var player = new FakePlayer
+        {
+            State = VideoPlaybackState.Paused,
+            Duration = TimeSpan.FromMinutes(2),
+            Position = TimeSpan.FromSeconds(30),
+        };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Width = 800, Height = 450, Content = control };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var centerPlay = Find<Button>(control, "PART_CenterPlayButton");
+        var buffering = Find<Control>(control, "PART_BufferingIndicator");
+        var rewind = Find<Button>(control, "PART_RewindButton");
+        var forward = Find<Button>(control, "PART_ForwardButton");
+        var loop = Find<Button>(control, "PART_LoopButton");
+        var speed = Find<Button>(control, "PART_SpeedButton");
+
+        Assert.True(centerPlay.IsVisible);
+        Assert.False(buffering.IsVisible);
+        Assert.Equal("1x", speed.Content);
+
+        forward.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(TimeSpan.FromSeconds(40), player.Position);
+
+        rewind.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(TimeSpan.FromSeconds(30), player.Position);
+
+        loop.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.True(player.IsLooping);
+        Assert.Contains(":looping", control.Classes);
+        Assert.Contains("active", loop.Classes);
+
+        player.PlaybackRate = 1.5;
+        player.Notify(nameof(IVideoPlayer.PlaybackRate));
+        Assert.Equal("1.5x", speed.Content);
+
+        centerPlay.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(VideoPlaybackState.Playing, player.State);
+        Assert.False(centerPlay.IsVisible);
+
+        player.State = VideoPlaybackState.Opening;
+        player.Notify(nameof(IVideoPlayer.State));
+        Assert.True(buffering.IsVisible);
+        Assert.False(centerPlay.IsVisible);
+
+        player.State = VideoPlaybackState.Ended;
+        player.Notify(nameof(IVideoPlayer.State));
+        Assert.False(buffering.IsVisible);
+        Assert.True(centerPlay.IsVisible);
+
+        window.Close();
+    }
+
     private static T Find<T>(Control parent, string name) where T : Control =>
         parent.GetVisualDescendants().OfType<T>().FirstOrDefault(x => x.Name == name)
         ?? parent.GetLogicalDescendants().OfType<T>().Single(x => x.Name == name);
@@ -555,6 +612,8 @@ public class VideoPlayerControlTests
         public bool CanSeek { get; init; } = true;
         public double Volume { get; set; } = 1;
         public bool IsMuted { get; set; }
+        public double PlaybackRate { get; set; } = 1.0;
+        public bool IsLooping { get; set; }
         public Bitmap? Frame { get; init; }
         public event PropertyChangedEventHandler? PropertyChanged;
         public event EventHandler? FrameChanged { add { } remove { } }

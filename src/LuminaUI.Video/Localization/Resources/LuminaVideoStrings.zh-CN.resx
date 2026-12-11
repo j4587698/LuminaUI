@@ -18,8 +18,26 @@
   <data name="Video.Pause" xml:space="preserve">
     <value>暂停</value>
   </data>
+  <data name="Video.Replay" xml:space="preserve">
+    <value>重新播放</value>
+  </data>
   <data name="Video.Stop" xml:space="preserve">
     <value>停止</value>
+  </data>
+  <data name="Video.Rewind10" xml:space="preserve">
+    <value>快退 10 秒</value>
+  </data>
+  <data name="Video.Forward10" xml:space="preserve">
+    <value>快进 10 秒</value>
+  </data>
+  <data name="Video.LoopOn" xml:space="preserve">
+    <value>循环播放：开</value>
+  </data>
+  <data name="Video.LoopOff" xml:space="preserve">
+    <value>循环播放：关</value>
+  </data>
+  <data name="Video.Speed" xml:space="preserve">
+    <value>播放速度</value>
   </data>
   <data name="Video.Mute" xml:space="preserve">
     <value>静音</value>

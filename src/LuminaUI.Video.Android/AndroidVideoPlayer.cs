@@ -16,6 +16,8 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private const int ExoStateBuffering = 2;
     private const int ExoStateReady = 3;
     private const int ExoStateEnded = 4;
+    private const int ExoRepeatModeOff = 0;
+    private const int ExoRepeatModeOne = 1;
     private readonly IExoPlayer player;
     private readonly PlayerListener playerListener;
     private readonly DispatcherTimer timer;
@@ -24,8 +26,8 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private VideoPlaybackState state;
     private TimeSpan position;
     private TimeSpan? duration;
-    private double buffering, volume = 1;
-    private bool muted, disposed, opened, stopped, ended;
+    private double buffering, volume = 1, playbackRate = 1.0;
+    private bool muted, isLooping, disposed, opened, stopped, ended;
     private string renderingMode = "OpenGL ES (initializing)";
     private DateTimeOffset surfaceDeadline;
     private Exception? surfaceError;
@@ -120,6 +122,31 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             if (muted == value) return;
             muted = value;
             player.Volume = value ? 0 : (float)volume;
+            Notify();
+        }
+    }
+    public double PlaybackRate
+    {
+        get => playbackRate;
+        set
+        {
+            Verify();
+            var clamped = Math.Clamp(double.IsFinite(value) ? value : 1.0, 0.25, 4.0);
+            if (Math.Abs(playbackRate - clamped) < 0.001) return;
+            playbackRate = clamped;
+            player.SetPlaybackSpeed((float)clamped);
+            Notify();
+        }
+    }
+    public bool IsLooping
+    {
+        get => isLooping;
+        set
+        {
+            Verify();
+            if (isLooping == value) return;
+            isLooping = value;
+            player.RepeatMode = value ? ExoRepeatModeOne : ExoRepeatModeOff;
             Notify();
         }
     }

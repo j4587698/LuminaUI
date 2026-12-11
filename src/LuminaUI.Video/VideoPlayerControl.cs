@@ -25,22 +25,56 @@ namespace LuminaUI.Video;
 /// </summary>
 [TemplatePart("PART_Surface", typeof(Panel))]
 [TemplatePart("PART_VideoView", typeof(VideoView))]
+[TemplatePart("PART_CenterPlayButton", typeof(Button))]
+[TemplatePart("PART_BufferingIndicator", typeof(Control))]
 [TemplatePart("PART_Toolbar", typeof(Control))]
 [TemplatePart("PART_BackdropBlur", typeof(LuminaBackdropBlur))]
 [TemplatePart("PART_StatusText", typeof(TextBlock))]
 [TemplatePart("PART_SeekSlider", typeof(LuminaPlaybackSlider))]
 [TemplatePart("PART_PlayPauseButton", typeof(Button))]
+[TemplatePart("PART_RewindButton", typeof(Button))]
+[TemplatePart("PART_ForwardButton", typeof(Button))]
 [TemplatePart("PART_StopButton", typeof(Button))]
 [TemplatePart("PART_PositionText", typeof(TextBlock))]
 [TemplatePart("PART_DurationText", typeof(TextBlock))]
+[TemplatePart("PART_SpeedButton", typeof(Button))]
+[TemplatePart("PART_LoopButton", typeof(Button))]
 [TemplatePart("PART_MuteButton", typeof(Button))]
 [TemplatePart("PART_VolumeSlider", typeof(LuminaPlaybackSlider))]
 [TemplatePart("PART_FullScreenButton", typeof(Button))]
-[PseudoClasses(":playing", ":muted", ":fullscreen", ":controls-hidden", ":narrow", ":compact")]
+[PseudoClasses(":playing", ":paused", ":ended", ":opening", ":muted", ":looping", ":fullscreen", ":controls-hidden", ":narrow", ":compact")]
 public class VideoPlayerControl : TemplatedControl
 {
     private const string ResourceBaseName = "LuminaUI.Video.Localization.Resources.LuminaVideoStrings";
     private static readonly Uri DefaultThemeUri = new("avares://LuminaUI.Video/Themes/VideoPlayerControl.axaml");
+
+    private static readonly double[] PlaybackSpeedOptions = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+    // Material-Rounded 24x24 optical vector paths, parsed once and reused across controls.
+    private static readonly Geometry PlayIconGeometry = Geometry.Parse(
+        "M8 6.82v10.36c0 .79.87 1.27 1.54.84l8.14-5.18a1 1 0 0 0 0-1.69L9.54 5.98A.998.998 0 0 0 8 6.82z");
+    private static readonly Geometry PauseIconGeometry = Geometry.Parse(
+        "M8 5a2 2 0 0 0-2 2v10a2 2 0 1 0 4 0V7a2 2 0 0 0-2-2zm8 0a2 2 0 0 0-2 2v10a2 2 0 1 0 4 0V7a2 2 0 0 0-2-2z");
+    private static readonly Geometry ReplayIconGeometry = Geometry.Parse(
+        "M12 5V2.21c0-.45-.54-.67-.85-.35l-3.8 3.79c-.2.2-.2.51 0 .71l3.79 3.79c.32.31.86.09.86-.36V7c3.73 0 6.68 3.42 5.86 7.29-.47 2.27-2.31 4.1-4.57 4.57-3.57.75-6.75-1.7-7.23-5.01-.07-.48-.49-.85-.98-.85-.6 0-1.08.53-1 1.13.62 4.39 4.8 7.64 9.53 6.72 3.12-.61 5.63-3.12 6.24-6.24C20.84 9.48 16.94 5 12 5z");
+    private static readonly Geometry Rewind10IconGeometry = Geometry.Parse(
+        "M11.99 5V2.21c0-.45-.54-.67-.85-.35l-3.8 3.79c-.2.2-.2.51 0 .71l3.79 3.79c.32.31.86.09.86-.36V7c3.73 0 6.68 3.42 5.86 7.29-.47 2.27-2.31 4.1-4.57 4.57-3.57.75-6.75-1.7-7.23-5.01-.07-.48-.49-.85-.98-.85-.6 0-1.08.53-1 1.13.62 4.39 4.8 7.64 9.53 6.72 3.12-.61 5.63-3.12 6.24-6.24C20.84 9.48 16.94 5 11.99 5zM10.89 16h-.85v-3.26l-1.01.31v-.69l1.77-.63h.09V16zm4.28-1.76c0 .32-.03.6-.1.82s-.17.42-.29.57-.28.26-.45.33-.37.1-.59.1-.41-.03-.59-.1-.33-.18-.46-.33-.23-.34-.3-.57-.11-.5-.11-.82v-.74c0-.32.03-.6.1-.82s.17-.42.29-.57.28-.26.45-.33.37-.1.59-.1.41.03.59.1.33.18.46.33.23.34.3.57.11.5.11.82v.74zm-.85-.84c0-.19-.01-.35-.04-.48s-.07-.23-.12-.31-.11-.14-.19-.17-.16-.05-.25-.05-.18.02-.25.05-.14.09-.19.17-.09.18-.12.31-.04.29-.04.48v.97c0 .19.01.35.04.48s.07.24.12.32.11.14.19.17.16.05.25.05.18-.02.25-.05.14-.09.19-.17.09-.19.12-.32.04-.29.04-.48v-.97z");
+    private static readonly Geometry Forward10IconGeometry = Geometry.Parse(
+        "M18.01 13c0 3.31-2.69 6-6 6s-6-2.69-6-6 2.69-6 6-6v2.79c0 .45.54.67.85.35l3.79-3.79c.2-.2.2-.51 0-.71l-3.79-3.79c-.31-.32-.85-.09-.85.35V5c-4.95 0-8.85 4.48-7.82 9.63.61 3.12 3.12 5.63 6.24 6.24 4.73.92 8.91-2.33 9.53-6.72.08-.6-.4-1.13-1-1.13-.49 0-.91.37-.98.85-.02.04-.03.09-.03.13zm-7.12 3h-.85v-3.26l-1.01.31v-.69l1.77-.63h.09V16zm4.28-1.76c0 .32-.03.6-.1.82s-.17.42-.29.57-.28.26-.45.33-.37.1-.59.1-.41-.03-.59-.1-.33-.18-.46-.33-.23-.34-.3-.57-.11-.5-.11-.82v-.74c0-.32.03-.6.1-.82s.17-.42.29-.57.28-.26.45-.33.37-.1.59-.1.41.03.59.1.33.18.46.33.23.34.3.57.11.5.11.82v.74zm-.85-.84c0-.19-.01-.35-.04-.48s-.07-.23-.12-.31-.11-.14-.19-.17-.16-.05-.25-.05-.18.02-.25.05-.14.09-.19.17-.09.18-.12.31-.04.29-.04.48v.97c0 .19.01.35.04.48s.07.24.12.32.11.14.19.17.16.05.25.05.18-.02.25-.05.14-.09.19-.17.09-.19.12-.32.04-.29.04-.48v-.97z");
+    private static readonly Geometry StopIconGeometry = Geometry.Parse(
+        "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z");
+    private static readonly Geometry LoopIconGeometry = Geometry.Parse(
+        "M7 7h10v1.79c0 .45.54.67.85.35l2.79-2.79c.2-.2.2-.51 0-.71l-2.79-2.79c-.31-.31-.85-.09-.85.36V5H6c-.55 0-1 .45-1 1v4c0 .55.45 1 1 1s1-.45 1-1V7zm10 10H7v-1.79c0-.45-.54-.67-.85-.35l-2.79 2.79c-.2.2-.2.51 0 .71l2.79 2.79c.31.31.85.09.85-.36V19h11c.55 0 1-.45 1-1v-4c0-.55-.45-1-1-1s-1 .45-1 1v3z");
+    private static readonly Geometry VolumeHighIconGeometry = Geometry.Parse(
+        "M3 10v4c0 .55.45 1 1 1h3l3.29 3.29c.63.63 1.71.18 1.71-.71V6.41c0-.89-1.08-1.34-1.71-.71L7 9H4c-.55 0-1 .45-1 1zm13.5 2A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 4.45v.2c0 .38.25.71.6.85C17.18 6.53 19 9.06 19 12s-1.82 5.47-4.4 6.5c-.36.14-.6.47-.6.85v.2c0 .63.63 1.07 1.21.85C18.6 19.11 21 15.84 21 12s-2.4-7.11-5.79-8.4c-.58-.23-1.21.22-1.21.85z");
+    private static readonly Geometry VolumeLowIconGeometry = Geometry.Parse(
+        "M5 10v4c0 .55.45 1 1 1h3l3.29 3.29c.63.63 1.71.18 1.71-.71V6.41c0-.89-1.08-1.34-1.71-.71L9 9H6c-.55 0-1 .45-1 1zm13.5 2A4.5 4.5 0 0 0 16 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z");
+    private static readonly Geometry VolumeMutedIconGeometry = Geometry.Parse(
+        "M3.63 3.63a.996.996 0 0 0 0 1.41L7.29 8.7 7 9H4c-.55 0-1 .45-1 1v4c0 .55.45 1 1 1h3l3.29 3.29c.63.63 1.71.18 1.71-.71v-4.17l4.18 4.18c-.49.37-1.02.68-1.6.91-.36.15-.58.53-.58.92 0 .72.73 1.18 1.39.91.8-.33 1.55-.77 2.22-1.31l1.34 1.34a.996.996 0 1 0 1.41-1.41L5.05 3.63a.996.996 0 0 0-1.42 0zM19 12c0 .82-.15 1.61-.41 2.34l1.53 1.53c.56-1.17.88-2.48.88-3.87 0-3.83-2.4-7.11-5.78-8.4-.59-.23-1.22.23-1.22.86v.19c0 .38.25.71.61.85C17.18 6.54 19 9.06 19 12zm-8.71-6.29l-.17.17L12 7.76V6.41c0-.89-1.08-1.33-1.71-.7zM16.5 12A4.5 4.5 0 0 0 14 7.97v1.79l2.48 2.48c.01-.08.02-.16.02-.24z");
+    private static readonly Geometry FullScreenEnterIconGeometry = Geometry.Parse(
+        "M6 14c-.55 0-1 .45-1 1v3c0 .55.45 1 1 1h3c.55 0 1-.45 1-1s-.45-1-1-1H7v-2c0-.55-.45-1-1-1zm0-4c.55 0 1-.45 1-1V7h2c.55 0 1-.45 1-1s-.45-1-1-1H6c-.55 0-1 .45-1 1v3c0 .55.45 1 1 1zm11 7h-2c-.55 0-1 .45-1 1s.45 1 1 1h3c.55 0 1-.45 1-1v-3c0-.55-.45-1-1-1s-1 .45-1 1v2zM14 6c0 .55.45 1 1 1h2v2c0 .55.45 1 1 1s1-.45 1-1V6c0-.55-.45-1-1-1h-3c-.55 0-1 .45-1 1z");
+    private static readonly Geometry FullScreenExitIconGeometry = Geometry.Parse(
+        "M6 16h2v2c0 .55.45 1 1 1s1-.45 1-1v-3c0-.55-.45-1-1-1H6c-.55 0-1 .45-1 1s.45 1 1 1zm2-8H6c-.55 0-1 .45-1 1s.45 1 1 1h3c.55 0 1-.45 1-1V6c0-.55-.45-1-1-1s-1 .45-1 1v2zm7 11c.55 0 1-.45 1-1v-2h2c.55 0 1-.45 1-1s-.45-1-1-1h-3c-.55 0-1 .45-1 1v3c0 .55.45 1 1 1zm1-11V6c0-.55-.45-1-1-1s-1 .45-1 1v3c0 .55.45 1 1 1h3c.55 0 1-.45 1-1s-.45-1-1-1h-2z");
 
     public static readonly StyledProperty<IVideoPlayer?> PlayerProperty =
         AvaloniaProperty.Register<VideoPlayerControl, IVideoPlayer?>(nameof(Player));
@@ -66,9 +100,15 @@ public class VideoPlayerControl : TemplatedControl
     private readonly DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private Panel? surface;
     private VideoView? videoView;
+    private Button? centerPlayButton;
+    private Control? bufferingIndicator;
     private Control? toolbar;
     private Button? playButton;
+    private Button? rewindButton;
+    private Button? forwardButton;
     private Button? stopButton;
+    private Button? speedButton;
+    private Button? loopButton;
     private Button? muteButton;
     private Button? fullScreenButton;
     private LuminaPlaybackSlider? seekSlider;
@@ -76,12 +116,14 @@ public class VideoPlayerControl : TemplatedControl
     private TextBlock? positionText;
     private TextBlock? durationText;
     private TextBlock? statusText;
+    private Flyout? speedFlyout;
 
     private bool defaultResourcesAttached;
     private bool updating;
     private bool seeking;
     private bool changingVolume;
     private bool keyboardNavigation;
+    private bool speedFlyoutOpen;
     private bool subscribedToPlayer;
     private int lastPositionSeconds = -1;
     private int lastDurationSeconds = -2;
@@ -141,13 +183,19 @@ public class VideoPlayerControl : TemplatedControl
 
         surface = e.NameScope.Find<Panel>("PART_Surface");
         videoView = e.NameScope.Find<VideoView>("PART_VideoView");
+        centerPlayButton = e.NameScope.Find<Button>("PART_CenterPlayButton");
+        bufferingIndicator = e.NameScope.Find<Control>("PART_BufferingIndicator");
         toolbar = e.NameScope.Find<Control>("PART_Toolbar");
         statusText = e.NameScope.Find<TextBlock>("PART_StatusText");
         seekSlider = e.NameScope.Find<LuminaPlaybackSlider>("PART_SeekSlider");
         playButton = e.NameScope.Find<Button>("PART_PlayPauseButton");
+        rewindButton = e.NameScope.Find<Button>("PART_RewindButton");
+        forwardButton = e.NameScope.Find<Button>("PART_ForwardButton");
         stopButton = e.NameScope.Find<Button>("PART_StopButton");
         positionText = e.NameScope.Find<TextBlock>("PART_PositionText");
         durationText = e.NameScope.Find<TextBlock>("PART_DurationText");
+        speedButton = e.NameScope.Find<Button>("PART_SpeedButton");
+        loopButton = e.NameScope.Find<Button>("PART_LoopButton");
         muteButton = e.NameScope.Find<Button>("PART_MuteButton");
         volumeSlider = e.NameScope.Find<LuminaPlaybackSlider>("PART_VolumeSlider");
         fullScreenButton = e.NameScope.Find<Button>("PART_FullScreenButton");
@@ -174,8 +222,13 @@ public class VideoPlayerControl : TemplatedControl
             toolbar.LostFocus += OnToolbarLostFocus;
         }
 
+        if (centerPlayButton is not null) centerPlayButton.Click += OnPlayPauseClick;
         if (playButton is not null) playButton.Click += OnPlayPauseClick;
+        if (rewindButton is not null) rewindButton.Click += OnRewindClick;
+        if (forwardButton is not null) forwardButton.Click += OnForwardClick;
         if (stopButton is not null) stopButton.Click += OnStopClick;
+        if (speedButton is not null) speedButton.Click += OnSpeedClick;
+        if (loopButton is not null) loopButton.Click += OnLoopClick;
         if (muteButton is not null) muteButton.Click += OnMuteClick;
         if (fullScreenButton is not null) fullScreenButton.Click += OnFullScreenClick;
 
@@ -352,10 +405,24 @@ public class VideoPlayerControl : TemplatedControl
             toolbar.LostFocus -= OnToolbarLostFocus;
             toolbar = null;
         }
+        if (centerPlayButton is not null) { centerPlayButton.Click -= OnPlayPauseClick; centerPlayButton = null; }
+        bufferingIndicator = null;
         if (playButton is not null) { playButton.Click -= OnPlayPauseClick; playButton = null; }
+        if (rewindButton is not null) { rewindButton.Click -= OnRewindClick; rewindButton = null; }
+        if (forwardButton is not null) { forwardButton.Click -= OnForwardClick; forwardButton = null; }
         if (stopButton is not null) { stopButton.Click -= OnStopClick; stopButton = null; }
+        if (speedButton is not null) { speedButton.Click -= OnSpeedClick; speedButton = null; }
+        if (loopButton is not null) { loopButton.Click -= OnLoopClick; loopButton = null; }
         if (muteButton is not null) { muteButton.Click -= OnMuteClick; muteButton = null; }
         if (fullScreenButton is not null) { fullScreenButton.Click -= OnFullScreenClick; fullScreenButton = null; }
+        if (speedFlyout is not null)
+        {
+            speedFlyout.Hide();
+            speedFlyout.Opened -= OnSpeedFlyoutOpened;
+            speedFlyout.Closed -= OnSpeedFlyoutClosed;
+            speedFlyout = null;
+        }
+        speedFlyoutOpen = false;
         if (seekSlider is not null)
         {
             seekSlider.RemoveHandler(PointerPressedEvent, OnSeekPointerPressedTunnel);
@@ -393,8 +460,18 @@ public class VideoPlayerControl : TemplatedControl
 
     private void ApplyStaticLabelsAndIcons()
     {
+        if (rewindButton is not null)
+            SetIcon(rewindButton, Rewind10IconGeometry, 17, 17, default, Loc("Video.Rewind10", "Rewind 10 seconds"));
+        if (forwardButton is not null)
+            SetIcon(forwardButton, Forward10IconGeometry, 17, 17, default, Loc("Video.Forward10", "Forward 10 seconds"));
         if (stopButton is not null)
-            SetIcon(stopButton, "M6 6 H18 V18 H6 Z", Loc("Video.Stop", "Stop"));
+            SetIcon(stopButton, StopIconGeometry, 12, 12, default, Loc("Video.Stop", "Stop"));
+        if (speedButton is not null)
+        {
+            var speedLabel = Loc("Video.Speed", "Playback speed");
+            ToolTip.SetTip(speedButton, speedLabel);
+            AutomationProperties.SetName(speedButton, speedLabel);
+        }
         if (seekSlider is not null)
         {
             var seekLabel = Loc("Video.Seek", "Seek");
@@ -410,9 +487,96 @@ public class VideoPlayerControl : TemplatedControl
     }
 
     private void OnPlayPauseClick(object? sender, RoutedEventArgs e) => TogglePlayPause();
+    private void OnRewindClick(object? sender, RoutedEventArgs e) => SeekBy(TimeSpan.FromSeconds(-10));
+    private void OnForwardClick(object? sender, RoutedEventArgs e) => SeekBy(TimeSpan.FromSeconds(10));
     private void OnStopClick(object? sender, RoutedEventArgs e) => Execute(p => p.Stop());
+    private void OnLoopClick(object? sender, RoutedEventArgs e) => Execute(p => p.IsLooping = !p.IsLooping);
     private void OnMuteClick(object? sender, RoutedEventArgs e) => Execute(p => p.IsMuted = !p.IsMuted);
     private void OnFullScreenClick(object? sender, RoutedEventArgs e) => fullScreenRequested?.Invoke(this, EventArgs.Empty);
+
+    private void OnSpeedClick(object? sender, RoutedEventArgs e)
+    {
+        if (speedButton is null || Player is null) return;
+        speedFlyout ??= CreateSpeedFlyout();
+        PopulateSpeedFlyout(speedFlyout);
+        speedFlyout.ShowAt(speedButton);
+    }
+
+    private Flyout CreateSpeedFlyout()
+    {
+        var presenterTheme = new ControlTheme(typeof(FlyoutPresenter));
+        presenterTheme.Setters.Add(new Setter(BackgroundProperty, Brushes.Transparent));
+        presenterTheme.Setters.Add(new Setter(BorderBrushProperty, Brushes.Transparent));
+        presenterTheme.Setters.Add(new Setter(BorderThicknessProperty, new Thickness(0)));
+        presenterTheme.Setters.Add(new Setter(PaddingProperty, new Thickness(0)));
+        presenterTheme.Setters.Add(new Setter(MinWidthProperty, 0.0));
+        presenterTheme.Setters.Add(new Setter(MinHeightProperty, 0.0));
+
+        var flyout = new Flyout
+        {
+            Placement = PlacementMode.Top,
+            ShowMode = FlyoutShowMode.TransientWithDismissOnPointerMoveAway,
+            FlyoutPresenterTheme = presenterTheme,
+        };
+        flyout.Opened += OnSpeedFlyoutOpened;
+        flyout.Closed += OnSpeedFlyoutClosed;
+        return flyout;
+    }
+
+    private void PopulateSpeedFlyout(Flyout flyout)
+    {
+        var currentRate = Player?.PlaybackRate ?? 1.0;
+        var panel = new StackPanel { Spacing = 2, MinWidth = 76 };
+        foreach (var rate in PlaybackSpeedOptions)
+        {
+            var selected = Math.Abs(currentRate - rate) < 0.01;
+            var optionButton = new Button
+            {
+                Content = FormatSpeed(rate),
+                HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Center,
+                Height = 28,
+                Padding = new Thickness(12, 0),
+                CornerRadius = new CornerRadius(7),
+                FontSize = 12,
+                FontWeight = selected ? FontWeight.SemiBold : FontWeight.Normal,
+                Foreground = Brushes.White,
+                Background = selected
+                    ? new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF))
+                    : Brushes.Transparent,
+                BorderThickness = default,
+                Cursor = new Cursor(StandardCursorType.Hand),
+            };
+            optionButton.Click += (_, _) =>
+            {
+                Execute(p => p.PlaybackRate = rate);
+                flyout.Hide();
+            };
+            panel.Children.Add(optionButton);
+        }
+
+        flyout.Content = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x14, 0x16, 0x1E)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(4),
+            Child = panel,
+        };
+    }
+
+    private void OnSpeedFlyoutOpened(object? sender, EventArgs e)
+    {
+        speedFlyoutOpen = true;
+        hideTimer.Stop();
+    }
+
+    private void OnSpeedFlyoutClosed(object? sender, EventArgs e)
+    {
+        speedFlyoutOpen = false;
+        ScheduleHide();
+    }
 
     private void OnVideoPointerPressed(object? sender, PointerPressedEventArgs e)
     {
@@ -435,11 +599,16 @@ public class VideoPlayerControl : TemplatedControl
     private void ApplyResponsiveVisibility(Size size)
     {
         if (size.Width <= 0) return;
-        bool narrow = size.Width < 420;
-        bool compact = size.Width < 300;
+        bool hideSkip = size.Width < 540;
+        bool narrow = size.Width < 440;
+        bool compact = size.Width < 340;
         PseudoClasses.Set(":narrow", narrow);
         PseudoClasses.Set(":compact", compact);
+        if (rewindButton is not null) rewindButton.IsVisible = !hideSkip;
+        if (forwardButton is not null) forwardButton.IsVisible = !hideSkip;
+        if (loopButton is not null) loopButton.IsVisible = !narrow;
         if (volumeSlider is not null) volumeSlider.IsVisible = !narrow;
+        if (speedButton is not null) speedButton.IsVisible = !compact;
         if (stopButton is not null) stopButton.IsVisible = !compact;
     }
 
@@ -507,7 +676,7 @@ public class VideoPlayerControl : TemplatedControl
     private void OnHideTimerTick(object? sender, EventArgs e)
     {
         hideTimer.Stop();
-        if (AutoHideControls && Player?.State == VideoPlaybackState.Playing && !seeking && !changingVolume && !keyboardNavigation)
+        if (AutoHideControls && Player?.State == VideoPlaybackState.Playing && !seeking && !changingVolume && !keyboardNavigation && !speedFlyoutOpen)
         {
             if (toolbar is not null) toolbar.IsVisible = false;
             PseudoClasses.Set(":controls-hidden", true);
@@ -605,27 +774,89 @@ public class VideoPlayerControl : TemplatedControl
         var ready = IsPlayerReady(player);
 
         PseudoClasses.Set(":playing", state == VideoPlaybackState.Playing);
+        PseudoClasses.Set(":paused", state == VideoPlaybackState.Paused);
+        PseudoClasses.Set(":ended", state == VideoPlaybackState.Ended);
+        PseudoClasses.Set(":opening", state == VideoPlaybackState.Opening);
         PseudoClasses.Set(":muted", player?.IsMuted == true);
+        PseudoClasses.Set(":looping", player?.IsLooping == true);
         PseudoClasses.Set(":fullscreen", IsFullScreen);
+
+        var canSeekNow = ready && player is { CanSeek: true, Duration.TotalSeconds: > 0 };
+
+        if (centerPlayButton is not null)
+        {
+            var showCenter = state is VideoPlaybackState.Paused or VideoPlaybackState.Ended;
+            centerPlayButton.IsVisible = showCenter;
+            if (showCenter)
+            {
+                var isEnded = state == VideoPlaybackState.Ended;
+                SetIcon(centerPlayButton,
+                    isEnded ? ReplayIconGeometry : PlayIconGeometry,
+                    isEnded ? 24 : 23,
+                    24,
+                    isEnded ? default : new Thickness(3, 0, 0, 0),
+                    isEnded ? Loc("Video.Replay", "Replay") : Loc("Video.Play", "Play"));
+            }
+        }
+
+        if (bufferingIndicator is not null)
+            bufferingIndicator.IsVisible = state == VideoPlaybackState.Opening && player is not null;
 
         if (playButton is not null)
         {
             playButton.IsEnabled = ready;
+            var isPlaying = state == VideoPlaybackState.Playing;
             SetIcon(playButton,
-                state == VideoPlaybackState.Playing ? "M6 4 H10 V20 H6 Z M14 4 H18 V20 H14 Z" : "M7 4 L20 12 L7 20 Z",
-                state == VideoPlaybackState.Playing ? Loc("Video.Pause", "Pause") : Loc("Video.Play", "Play"));
+                isPlaying ? PauseIconGeometry : PlayIconGeometry,
+                isPlaying ? 14 : 15,
+                16,
+                isPlaying ? default : new Thickness(2, 0, 0, 0),
+                isPlaying ? Loc("Video.Pause", "Pause") : Loc("Video.Play", "Play"));
         }
+
+        if (rewindButton is not null)
+            rewindButton.IsEnabled = canSeekNow;
+
+        if (forwardButton is not null)
+            forwardButton.IsEnabled = canSeekNow;
 
         if (stopButton is not null)
             stopButton.IsEnabled = ready;
 
+        if (speedButton is not null)
+        {
+            speedButton.IsEnabled = player is not null;
+            speedButton.Content = FormatSpeed(player?.PlaybackRate ?? 1.0);
+        }
+
+        if (loopButton is not null)
+        {
+            loopButton.IsEnabled = player is not null;
+            var looping = player?.IsLooping == true;
+            loopButton.Classes.Set("active", looping);
+            SetIcon(loopButton,
+                LoopIconGeometry,
+                16,
+                16,
+                default,
+                looping ? Loc("Video.LoopOn", "Loop: On") : Loc("Video.LoopOff", "Loop: Off"));
+        }
+
         if (muteButton is not null)
         {
             muteButton.IsEnabled = player is not null;
+            var isMuted = player?.IsMuted == true || (player?.Volume ?? 1) <= 0.001;
+            var vol = player?.Volume ?? 1;
+            var volGeometry = isMuted
+                ? VolumeMutedIconGeometry
+                : vol < 0.5 ? VolumeLowIconGeometry : VolumeHighIconGeometry;
+            var volWidth = isMuted ? 17 : vol < 0.5 ? 14 : 17;
+            var volHeight = isMuted ? 17 : 15;
             SetIcon(muteButton,
-                player?.IsMuted == true
-                    ? "M3 9 H7 L12 5 V19 L7 15 H3 Z M16 9 L21 14 L19.6 15.4 L14.6 10.4 Z M19.6 8.6 L21 10 L16 15 L14.6 13.6 Z"
-                    : "M3 9 H7 L12 5 V19 L7 15 H3 Z M15 8 C18 10 18 14 15 16 L14 14 C16 13 16 11 14 10 Z M17 5 C22 8 22 16 17 19 L16 17 C20 15 20 9 16 7 Z",
+                volGeometry,
+                volWidth,
+                volHeight,
+                default,
                 player?.IsMuted == true ? Loc("Video.Unmute", "Unmute") : Loc("Video.Mute", "Mute"));
         }
 
@@ -634,7 +865,7 @@ public class VideoPlayerControl : TemplatedControl
             fullScreenButton.IsEnabled = fullScreenRequested is not null;
 
         if (seekSlider is not null)
-            seekSlider.IsEnabled = ready && player is { CanSeek: true, Duration.TotalSeconds: > 0 };
+            seekSlider.IsEnabled = canSeekNow;
 
         if (volumeSlider is not null)
             volumeSlider.IsEnabled = player is not null;
@@ -649,7 +880,7 @@ public class VideoPlayerControl : TemplatedControl
             if (errorMessage is not null)
                 statusText.Text = FormatLoc("Video.Error", "Error: {0}", errorMessage);
             else if (state != VideoPlaybackState.Failed)
-                statusText.Text = state == VideoPlaybackState.Opening && player is not null
+                statusText.Text = state == VideoPlaybackState.Opening && player is not null && bufferingIndicator is null
                     ? FormatLoc("Video.Loading", "Loading... {0}", player.BufferingProgress.ToString("P0"))
                     : string.Empty;
             statusText.IsVisible = !string.IsNullOrEmpty(statusText.Text);
@@ -695,19 +926,36 @@ public class VideoPlayerControl : TemplatedControl
     private static string FormatTime(TimeSpan value) =>
         value.TotalHours >= 1 ? $"{(int)value.TotalHours}:{value.Minutes:00}:{value.Seconds:00}" : $"{value.Minutes:00}:{value.Seconds:00}";
 
+    private static string FormatSpeed(double rate) =>
+        Math.Abs(rate - Math.Round(rate)) < 0.01
+            ? $"{Math.Round(rate):0}x"
+            : $"{rate:0.##}x";
+
     private static string Loc(string key, string fallback) =>
         LuminaLocalization.TryGet(key, out var value) ? value : fallback;
 
     private static string FormatLoc(string key, string fallbackFormat, object arg) =>
         string.Format(LuminaLocalization.CurrentCulture, Loc(key, fallbackFormat), arg);
 
-    private static void SetIcon(Button button, string geometry, string label)
+    private static void SetIcon(Button button, Geometry geometry, double width, double height, Thickness margin, string label)
     {
-        if (ToolTip.GetTip(button) as string == label && button.Content is PathIcon) return;
-        if (button.Content is not PathIcon existing || ToolTip.GetTip(button) as string != label)
+        if (button.Content is PathIcon existing && ReferenceEquals(existing.Data, geometry))
         {
-            button.Content = new PathIcon { Data = Geometry.Parse(geometry), Width = 18, Height = 18 };
+            if (ToolTip.GetTip(button) as string != label)
+            {
+                ToolTip.SetTip(button, label);
+                AutomationProperties.SetName(button, label);
+            }
+            return;
         }
+
+        button.Content = new PathIcon
+        {
+            Data = geometry,
+            Width = width,
+            Height = height,
+            Margin = margin,
+        };
         ToolTip.SetTip(button, label);
         AutomationProperties.SetName(button, label);
     }
@@ -716,9 +964,10 @@ public class VideoPlayerControl : TemplatedControl
     {
         if (fullScreenButton is null) return;
         SetIcon(fullScreenButton,
-            IsFullScreen
-                ? "M4 9 H9 V4 H7 V7 H4 Z M15 4 V9 H20 V7 H17 V4 Z M4 15 H9 V20 H7 V17 H4 Z M15 15 H20 V17 H17 V20 H15 Z"
-                : "M4 10 V4 H10 V6 H6 V10 Z M14 4 H20 V10 H18 V6 H14 Z M4 14 H6 V18 H10 V20 H4 Z M18 14 H20 V20 H14 V18 H18 Z",
+            IsFullScreen ? FullScreenExitIconGeometry : FullScreenEnterIconGeometry,
+            15,
+            15,
+            default,
             IsFullScreen ? Loc("Video.ExitFullScreen", "Exit full screen") : Loc("Video.FullScreen", "Full screen"));
     }
 
@@ -734,7 +983,7 @@ public class VideoPlayerControl : TemplatedControl
     private void ScheduleHide()
     {
         hideTimer.Stop();
-        if (AutoHideControls && Player?.State == VideoPlaybackState.Playing && !seeking && !changingVolume && !keyboardNavigation)
+        if (AutoHideControls && Player?.State == VideoPlaybackState.Playing && !seeking && !changingVolume && !keyboardNavigation && !speedFlyoutOpen)
             hideTimer.Start();
     }
 }

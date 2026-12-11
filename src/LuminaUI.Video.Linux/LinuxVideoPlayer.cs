@@ -52,6 +52,8 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private double bufferingProgress;
     private double volume = 1.0;
     private bool isMuted;
+    private double playbackRate = 1.0;
+    private bool isLooping;
     private Stretch videoStretch = Stretch.Uniform;
     private WriteableBitmap? frame;
     private string renderingMode = "GPU (libmpv OpenGL)";
@@ -151,6 +153,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 IntPtr.Zero);
 
             ApplyAudioSettings();
+            ApplyPlaybackSettings();
             ApplyStretchSettings();
 
             positionTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
@@ -205,6 +208,33 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             if (isMuted == value) return;
             isMuted = value;
             ApplyAudioSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public double PlaybackRate
+    {
+        get => playbackRate;
+        set
+        {
+            ThrowIfDisposed();
+            var clamped = Math.Clamp(double.IsFinite(value) ? value : 1.0, 0.25, 4.0);
+            if (Math.Abs(playbackRate - clamped) < 0.001) return;
+            playbackRate = clamped;
+            ApplyPlaybackSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool IsLooping
+    {
+        get => isLooping;
+        set
+        {
+            ThrowIfDisposed();
+            if (isLooping == value) return;
+            isLooping = value;
+            ApplyPlaybackSettings();
             OnPropertyChanged();
         }
     }
@@ -296,6 +326,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         lastErrorLog = null;
         MpvNative.SetFlag(mpv, "pause", false);
         ApplyAudioSettings();
+        ApplyPlaybackSettings();
         ApplyStretchSettings();
 
         var mediaArg = source.IsFile ? source.LocalPath : source.AbsoluteUri;
@@ -1042,6 +1073,13 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (mpv == IntPtr.Zero) return;
         MpvNative.SetDouble(mpv, "volume", volume * 100.0);
         MpvNative.SetFlag(mpv, "mute", isMuted);
+    }
+
+    private void ApplyPlaybackSettings()
+    {
+        if (mpv == IntPtr.Zero) return;
+        MpvNative.SetDouble(mpv, "speed", playbackRate);
+        MpvNative.mpv_set_property_string(mpv, "loop-file", isLooping ? "inf" : "no");
     }
 
     private void ApplyStretchSettings()

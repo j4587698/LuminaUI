@@ -35,7 +35,8 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     private TimeSpan? duration;
     private double buffering;
     private double volume = 1;
-    private bool muted, disposed, opened, stopped;
+    private double playbackRate = 1.0;
+    private bool muted, isLooping, disposed, opened, stopped;
     private int available, framePumpScheduled, generation;
 
     [DllImport("d3d11.dll", ExactSpelling = true)]
@@ -81,7 +82,8 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
                 if (value.IsFile && !File.Exists(value.LocalPath))
                     throw new FileNotFoundException("Video file does not exist.", value.LocalPath);
                 var current = Interlocked.Increment(ref generation);
-                player = new MediaPlayer { IsVideoFrameServerEnabled = true, Volume = volume, IsMuted = muted };
+                player = new MediaPlayer { IsVideoFrameServerEnabled = true, Volume = volume, IsMuted = muted, IsLoopingEnabled = isLooping };
+                player.PlaybackSession.PlaybackRate = playbackRate;
                 player.VideoFrameAvailable += (_, _) =>
                 {
                     if (Volatile.Read(ref generation) != current) return;
@@ -91,6 +93,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
                 player.MediaOpened += (_, _) => Post(current, () =>
                 {
                     opened = true;
+                    if (player is not null) player.PlaybackSession.PlaybackRate = playbackRate;
                     SetState(VideoPlaybackState.Paused);
                     SyncPlaybackSession();
                     Opened?.Invoke(this, EventArgs.Empty);
@@ -150,6 +153,31 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     {
         get => muted;
         set { Verify(); if (muted == value) return; if (player is not null) player.IsMuted = value; muted = value; Notify(); }
+    }
+    public double PlaybackRate
+    {
+        get => playbackRate;
+        set
+        {
+            Verify();
+            var clamped = Math.Clamp(double.IsFinite(value) ? value : 1.0, 0.25, 4.0);
+            if (Math.Abs(playbackRate - clamped) < 0.001) return;
+            playbackRate = clamped;
+            if (player is not null) player.PlaybackSession.PlaybackRate = clamped;
+            Notify();
+        }
+    }
+    public bool IsLooping
+    {
+        get => isLooping;
+        set
+        {
+            Verify();
+            if (isLooping == value) return;
+            isLooping = value;
+            if (player is not null) player.IsLoopingEnabled = value;
+            Notify();
+        }
     }
 
     public void Play()

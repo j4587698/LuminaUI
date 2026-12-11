@@ -18,8 +18,26 @@
   <data name="Video.Pause" xml:space="preserve">
     <value>Pause</value>
   </data>
+  <data name="Video.Replay" xml:space="preserve">
+    <value>Replay</value>
+  </data>
   <data name="Video.Stop" xml:space="preserve">
     <value>Stop</value>
+  </data>
+  <data name="Video.Rewind10" xml:space="preserve">
+    <value>Rewind 10 seconds</value>
+  </data>
+  <data name="Video.Forward10" xml:space="preserve">
+    <value>Forward 10 seconds</value>
+  </data>
+  <data name="Video.LoopOn" xml:space="preserve">
+    <value>Loop: On</value>
+  </data>
+  <data name="Video.LoopOff" xml:space="preserve">
+    <value>Loop: Off</value>
+  </data>
+  <data name="Video.Speed" xml:space="preserve">
+    <value>Playback speed</value>
   </data>
   <data name="Video.Mute" xml:space="preserve">
     <value>Mute</value>

@@ -27,6 +27,8 @@ public interface IVideoPlayer : INotifyPropertyChanged, IDisposable
     double BufferingProgress { get; }
     double Volume { get; set; }
     bool IsMuted { get; set; }
+    double PlaybackRate { get => 1.0; set { } }
+    bool IsLooping { get => false; set { } }
     Bitmap? Frame { get; }
     string? RenderingMode => null;
     bool CanPause => true;
