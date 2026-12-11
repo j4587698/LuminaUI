@@ -1,237 +1,725 @@
 using Android.Graphics;
 using Android.Opengl;
 using Android.Views;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.OpenGL;
 using Avalonia.OpenGL.Controls;
+using Avalonia.Platform;
+using Avalonia.Rendering.SceneGraph;
+using Avalonia.Skia;
 using Avalonia.Threading;
 using Java.Nio;
+using SkiaSharp;
 
 namespace LuminaUI.Video.Android;
 
-internal sealed class AndroidVideoVisual(AndroidVideoPlayer owner) : OpenGlControlBase
+/// <summary>
+/// Renders Android ExoPlayer frames directly from an external OpenGL ES <see cref="SurfaceTexture"/>
+/// into Avalonia's Skia GPU render pass (zero intermediate FBO and zero <c>glCopyTexSubImage2D</c> snapshot).
+/// Automatically falls back to an adaptive source-sized <see cref="OpenGlControlBase"/> if direct Skia OES
+/// wrapping is unavailable or a non-axis-aligned surface transform is encountered.
+/// </summary>
+internal sealed class AndroidVideoVisual : Control
 {
     private const int ExternalTexture = 0x8D65;
-    private SurfaceTexture? texture;
-    private Surface? surface;
-    private FrameListener? listener;
-    private FloatBuffer? vertices;
-    private int textureId, program, position, texCoord, matrixUniform;
-    private int active, pending, generation;
-    private bool hasFrame;
-    private readonly float[] transform = new float[16];
+    private const uint GlRgba8 = 0x8058;
+    private const double MinInitSurfaceDip = 16;
+    private const double MaxFboDimensionPx = 4096;
+
+    private readonly AndroidVideoPlayer owner;
+    private readonly DirectOesState directState;
+    private AndroidVideoSurface? fallbackSurface;
+    private TopLevel? attachedTopLevel;
+    private double renderScaling = 1;
     private int videoWidth, videoHeight;
     private float pixelRatio = 1;
     private Stretch stretch = Stretch.Uniform;
+    private bool usingFallback;
+    private bool stopped;
 
-    public Stretch Stretch { get => stretch; set { stretch = value; RequestNextFrameRendering(); } }
+    public AndroidVideoVisual(AndroidVideoPlayer owner)
+    {
+        this.owner = owner;
+        ClipToBounds = true;
+        directState = new DirectOesState(this, owner);
+    }
+
+    public Stretch Stretch
+    {
+        get => stretch;
+        set
+        {
+            if (stretch == value) return;
+            stretch = value;
+            if (usingFallback) InvalidateArrange();
+            else InvalidateVisual();
+        }
+    }
 
     public void SetVideoSize(int width, int height, float ratio)
     {
-        if (videoWidth == width && videoHeight == height && pixelRatio == ratio) return;
+        var normalizedRatio = ratio > 0 ? ratio : 1f;
+        if (videoWidth == width && videoHeight == height && pixelRatio == normalizedRatio) return;
         videoWidth = width;
         videoHeight = height;
-        pixelRatio = ratio > 0 ? ratio : 1;
-        RequestNextFrameRendering();
+        pixelRatio = normalizedRatio;
+        directState.SetVideoSize(width, height, normalizedRatio);
+        if (usingFallback)
+        {
+            fallbackSurface?.SetHasVideoSize(width > 0 && height > 0);
+            InvalidateArrange();
+        }
+        else
+        {
+            InvalidateVisual();
+        }
     }
 
     public void ClearFrame()
     {
-        hasFrame = false;
-        Interlocked.Exchange(ref pending, 0);
-        RequestNextFrameRendering();
+        if (usingFallback)
+            fallbackSurface?.ClearFrame();
+        else
+        {
+            directState.ClearFrame();
+            InvalidateVisual();
+        }
     }
 
     public void Stop()
     {
-        Interlocked.Increment(ref generation);
-        Volatile.Write(ref active, 0);
-        texture?.SetOnFrameAvailableListener(null);
+        stopped = true;
+        directState.StopAndRelease();
+        fallbackSurface?.Stop();
     }
 
-    protected override void OnOpenGlInit(GlInterface gl)
+    internal void ActivateFallback()
     {
-        try
+        if (usingFallback || stopped) return;
+        usingFallback = true;
+        directState.StopAndRelease();
+        fallbackSurface = new AndroidVideoSurface(owner)
         {
-            int[] ids = new int[1];
-            GLES20.GlGenTextures(1, ids, 0);
-            textureId = ids[0];
-            GLES20.GlBindTexture(ExternalTexture, textureId);
-            GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMinFilter, GLES20.GlLinear);
-            GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMagFilter, GLES20.GlLinear);
-            GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapS, GLES20.GlClampToEdge);
-            GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapT, GLES20.GlClampToEdge);
-            texture = new SurfaceTexture(textureId);
-            listener = new FrameListener(this);
-            texture.SetOnFrameAvailableListener(listener);
-            surface = new Surface(texture);
-            program = BuildProgram();
-            position = GLES20.GlGetAttribLocation(program, "position");
-            texCoord = GLES20.GlGetAttribLocation(program, "texCoord");
-            matrixUniform = GLES20.GlGetUniformLocation(program, "transform");
-            float[] data = [-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1];
-            vertices = ByteBuffer.AllocateDirect(data.Length * 4)!.Order(ByteOrder.NativeOrder()!)!.AsFloatBuffer()!;
-            vertices.Put(data);
-            vertices.Position(0);
-            Volatile.Write(ref active, 1);
-            int current = Interlocked.Increment(ref generation);
-            var readySurface = surface;
-            Dispatcher.UIThread.Post(() =>
+            RenderTransformOrigin = RelativePoint.TopLeft,
+            RenderScaling = renderScaling
+        };
+        fallbackSurface.SetHasVideoSize(videoWidth > 0 && videoHeight > 0);
+        RenderOptions.SetBitmapInterpolationMode(fallbackSurface, BitmapInterpolationMode.LowQuality);
+        VisualChildren.Add(fallbackSurface);
+        LogicalChildren.Add(fallbackSurface);
+        InvalidateMeasure();
+        InvalidateArrange();
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        attachedTopLevel = TopLevel.GetTopLevel(this);
+        if (attachedTopLevel is not null)
+        {
+            renderScaling = attachedTopLevel.RenderScaling > 0 ? attachedTopLevel.RenderScaling : 1;
+            if (fallbackSurface is not null) fallbackSurface.RenderScaling = renderScaling;
+            attachedTopLevel.ScalingChanged += OnScalingChanged;
+        }
+        if (usingFallback) InvalidateArrange();
+        else InvalidateVisual();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        if (attachedTopLevel is not null)
+        {
+            attachedTopLevel.ScalingChanged -= OnScalingChanged;
+            attachedTopLevel = null;
+        }
+        if (!usingFallback)
+            directState.StopAndRelease();
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void OnScalingChanged(object? sender, EventArgs e)
+    {
+        if (attachedTopLevel is null) return;
+        renderScaling = attachedTopLevel.RenderScaling > 0 ? attachedTopLevel.RenderScaling : 1;
+        if (fallbackSurface is not null) fallbackSurface.RenderScaling = renderScaling;
+        if (usingFallback) InvalidateArrange();
+        else InvalidateVisual();
+    }
+
+    protected override Size MeasureOverride(Size availableSize)
+    {
+        fallbackSurface?.Measure(availableSize);
+        return default;
+    }
+
+    protected override Size ArrangeOverride(Size finalSize)
+    {
+        if (!usingFallback || fallbackSurface is null)
+            return finalSize;
+
+        if (finalSize.Width <= 0 || finalSize.Height <= 0)
+        {
+            fallbackSurface.Arrange(new Avalonia.Rect(0, 0, MinInitSurfaceDip, MinInitSurfaceDip));
+            fallbackSurface.RenderTransform = null;
+            return finalSize;
+        }
+
+        if (videoWidth <= 0 || videoHeight <= 0)
+        {
+            var w = Math.Min(finalSize.Width, MinInitSurfaceDip);
+            var h = Math.Min(finalSize.Height, MinInitSurfaceDip);
+            fallbackSurface.Arrange(new Avalonia.Rect(0, 0, w, h));
+            fallbackSurface.RenderTransform = null;
+            return finalSize;
+        }
+
+        var scaling = renderScaling > 0 ? renderScaling : 1;
+        var dest = CalculateDestRect(finalSize, videoWidth * (double)pixelRatio, videoHeight, stretch);
+
+        double targetPxW = Math.Clamp(Math.Min(videoWidth * (double)pixelRatio, dest.Width * scaling), 1, MaxFboDimensionPx);
+        double targetPxH = Math.Clamp(Math.Min(videoHeight, dest.Height * scaling), 1, MaxFboDimensionPx);
+        double surfaceDipW = Math.Max(1.0 / scaling, targetPxW / scaling);
+        double surfaceDipH = Math.Max(1.0 / scaling, targetPxH / scaling);
+
+        fallbackSurface.Measure(new Size(surfaceDipW, surfaceDipH));
+        fallbackSurface.Arrange(new Avalonia.Rect(0, 0, surfaceDipW, surfaceDipH));
+
+        double scaleX = dest.Width / surfaceDipW;
+        double scaleY = dest.Height / surfaceDipH;
+        fallbackSurface.RenderTransform = new MatrixTransform(
+            Avalonia.Matrix.CreateScale(scaleX, scaleY) * Avalonia.Matrix.CreateTranslation(dest.X, dest.Y));
+
+        return finalSize;
+    }
+
+    public override void Render(DrawingContext context)
+    {
+        base.Render(context);
+        if (usingFallback || stopped || Bounds.Width <= 0 || Bounds.Height <= 0) return;
+        context.Custom(new DirectOesDrawOperation(
+            new Avalonia.Rect(Bounds.Size),
+            directState,
+            stretch));
+    }
+
+    private static Avalonia.Rect CalculateDestRect(Size hostSize, double sourceW, double sourceH, Stretch stretch)
+    {
+        double destW, destH;
+        switch (stretch)
+        {
+            case Stretch.Fill:
+                destW = hostSize.Width;
+                destH = hostSize.Height;
+                break;
+            case Stretch.None:
+                destW = sourceW;
+                destH = sourceH;
+                break;
+            case Stretch.UniformToFill:
             {
-                if (Volatile.Read(ref active) != 0 && current == Volatile.Read(ref generation))
-                    owner.SetSurface(readySurface);
-            });
+                double scale = Math.Max(hostSize.Width / sourceW, hostSize.Height / sourceH);
+                destW = sourceW * scale;
+                destH = sourceH * scale;
+                break;
+            }
+            default:
+            {
+                double scale = Math.Min(hostSize.Width / sourceW, hostSize.Height / sourceH);
+                destW = sourceW * scale;
+                destH = sourceH * scale;
+                break;
+            }
         }
-        catch (Exception ex)
-        {
-            Cleanup(deleteGl: true);
-            Dispatcher.UIThread.Post(() => owner.SurfaceFailed(ex));
-        }
+        return new Avalonia.Rect((hostSize.Width - destW) / 2.0, (hostSize.Height - destH) / 2.0, destW, destH);
     }
 
-    protected override void OnOpenGlRender(GlInterface gl, int fb)
+    private static void DispatchToUi(Action action)
     {
-        if (texture is null || vertices is null || program == 0) return;
-        try
+        if (Dispatcher.UIThread.CheckAccess())
+            action();
+        else
+            Dispatcher.UIThread.Post(action);
+    }
+
+    private sealed class DirectOesState(AndroidVideoVisual host, AndroidVideoPlayer owner)
+    {
+        private readonly AndroidVideoVisual host = host;
+        private readonly object sync = new();
+        private readonly float[] transform = new float[16];
+        private SurfaceTexture? texture;
+        private Surface? surface;
+        private DirectFrameListener? listener;
+        private int textureId;
+        private int active, pending, generation;
+        private bool initialized, hasFrame, failedOrFallback;
+        private int videoWidth, videoHeight;
+        private float pixelRatio = 1;
+
+        public void SetVideoSize(int width, int height, float ratio)
         {
+            lock (sync)
+            {
+                videoWidth = width;
+                videoHeight = height;
+                pixelRatio = ratio;
+            }
+        }
+
+        public void ClearFrame()
+        {
+            lock (sync)
+            {
+                hasFrame = false;
+                Interlocked.Exchange(ref pending, 0);
+            }
+        }
+
+        public void StopAndRelease()
+        {
+            Interlocked.Increment(ref generation);
+            Volatile.Write(ref active, 0);
+            Surface? oldSurface;
+            SurfaceTexture? oldTexture;
+            DirectFrameListener? oldListener;
+            lock (sync)
+            {
+                oldSurface = surface;
+                oldTexture = texture;
+                oldListener = listener;
+                surface = null;
+                texture = null;
+                listener = null;
+                hasFrame = false;
+                initialized = false;
+                textureId = 0;
+            }
+            oldTexture?.SetOnFrameAvailableListener(null);
+            if (oldSurface is not null || oldTexture is not null)
+            {
+                DispatchToUi(() =>
+                {
+                    owner.SetSurface(null);
+                    oldSurface?.Release();
+                    oldTexture?.Release();
+                    oldSurface?.Dispose();
+                    oldTexture?.Dispose();
+                    oldListener?.Dispose();
+                });
+            }
+        }
+
+        public void RenderToSkia(ImmediateDrawingContext context, Avalonia.Rect bounds, Stretch stretch)
+        {
+            if (failedOrFallback) return;
+
+            var leaseFeature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+            if (leaseFeature is null)
+            {
+                TriggerFallback();
+                return;
+            }
+
+            using var lease = leaseFeature.Lease();
+            var grContext = lease.GrContext;
+            var canvas = lease.SkCanvas;
+            if (grContext is null || canvas is null)
+            {
+                TriggerFallback();
+                return;
+            }
+
+            if (!initialized)
+            {
+                if (!InitializeOnGlThread(grContext))
+                {
+                    TriggerFallback();
+                    return;
+                }
+            }
+
+            SurfaceTexture? tex;
+            int texId, vw, vh;
+            float ratio;
+            lock (sync)
+            {
+                tex = texture;
+                texId = textureId;
+                vw = videoWidth;
+                vh = videoHeight;
+                ratio = pixelRatio;
+            }
+
+            if (tex is null || texId == 0) return;
+
             if (Interlocked.Exchange(ref pending, 0) != 0)
             {
-                texture.UpdateTexImage();
-                texture.GetTransformMatrix(transform);
+                // Flush pending GPU commands that may still be sampling the previous OES buffer.
+                grContext.Flush(submit: true);
+                tex.UpdateTexImage();
+                tex.GetTransformMatrix(transform);
+                grContext.ResetContext();
                 hasFrame = true;
             }
-            GLES20.GlBindFramebuffer(GLES20.GlFramebuffer, fb);
-            var scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1;
-            var width = Math.Max(1, (int)(Bounds.Width * scaling));
-            var height = Math.Max(1, (int)(Bounds.Height * scaling));
-            GLES20.GlViewport(0, 0, width, height);
-            GLES20.GlClearColor(0, 0, 0, 1);
-            GLES20.GlClear(GLES20.GlColorBufferBit);
-            if (!hasFrame || videoWidth <= 0 || videoHeight <= 0) return;
-            double sourceWidth = videoWidth * (double)pixelRatio;
-            double sourceHeight = videoHeight;
-            double sx = width / sourceWidth, sy = height / sourceHeight;
-            if (stretch != Stretch.Fill)
+
+            if (!hasFrame || vw <= 0 || vh <= 0) return;
+
+            // Fall back to OpenGL shader path for rotated/sheared surface transforms.
+            if (MathF.Abs(transform[1]) > 1e-4f || MathF.Abs(transform[4]) > 1e-4f)
             {
-                double scale = stretch switch
-                {
-                    Stretch.None => scaling,
-                    Stretch.UniformToFill => Math.Max(sx, sy),
-                    _ => Math.Min(sx, sy)
-                };
-                int w = Math.Max(1, (int)(sourceWidth * scale));
-                int h = Math.Max(1, (int)(sourceHeight * scale));
-                GLES20.GlViewport((width - w) / 2, (height - h) / 2, w, h);
+                TriggerFallback();
+                return;
             }
-            GLES20.GlUseProgram(program);
-            GLES20.GlActiveTexture(GLES20.GlTexture0);
-            GLES20.GlBindTexture(ExternalTexture, textureId);
-            GLES20.GlUniformMatrix4fv(matrixUniform, 1, false, transform, 0);
-            vertices.Position(0);
-            GLES20.GlVertexAttribPointer(position, 2, GLES20.GlFloat, false, 16, vertices);
-            vertices.Position(2);
-            GLES20.GlVertexAttribPointer(texCoord, 2, GLES20.GlFloat, false, 16, vertices);
-            GLES20.GlEnableVertexAttribArray(position);
-            GLES20.GlEnableVertexAttribArray(texCoord);
-            GLES20.GlDrawArrays(GLES20.GlTriangleStrip, 0, 4);
-            GLES20.GlDisableVertexAttribArray(position);
-            GLES20.GlDisableVertexAttribArray(texCoord);
+
+            var origin = transform[5] <= 0 ? GRSurfaceOrigin.TopLeft : GRSurfaceOrigin.BottomLeft;
+            var glInfo = new GRGlTextureInfo(ExternalTexture, (uint)texId, GlRgba8);
+            using var backendTexture = new GRBackendTexture(vw, vh, false, glInfo);
+            using var image = SKImage.FromTexture(grContext, backendTexture, origin, SKColorType.Rgba8888);
+            if (image is null)
+            {
+                TriggerFallback();
+                return;
+            }
+
+            // Compute axis-aligned source crop rect from SurfaceTexture transform matrix.
+            float u0 = transform[12];
+            float u1 = transform[12] + transform[0];
+            float leftU = Math.Clamp(MathF.Min(u0, u1), 0f, 1f);
+            float rightU = Math.Clamp(MathF.Max(u0, u1), 0f, 1f);
+
+            float vBottom = transform[13];
+            float vTop = transform[13] + transform[5];
+            float topV, bottomV;
+            if (origin == GRSurfaceOrigin.TopLeft)
+            {
+                topV = Math.Clamp(MathF.Min(vTop, vBottom), 0f, 1f);
+                bottomV = Math.Clamp(MathF.Max(vTop, vBottom), 0f, 1f);
+            }
+            else
+            {
+                topV = Math.Clamp(1f - MathF.Max(vTop, vBottom), 0f, 1f);
+                bottomV = Math.Clamp(1f - MathF.Min(vTop, vBottom), 0f, 1f);
+            }
+
+            var srcRect = new SKRect(leftU * vw, topV * vh, rightU * vw, bottomV * vh);
+            if (srcRect.Width <= 0 || srcRect.Height <= 0)
+                srcRect = new SKRect(0, 0, vw, vh);
+
+            var dest = CalculateDestRect(bounds.Size, vw * (double)ratio, vh, stretch);
+            var dstRect = new SKRect((float)dest.X, (float)dest.Y, (float)(dest.X + dest.Width), (float)(dest.Y + dest.Height));
+
+            using var paint = new SKPaint { IsAntialias = false, BlendMode = SKBlendMode.Src };
+            canvas.Save();
+            canvas.ClipRect(new SKRect(0, 0, (float)bounds.Width, (float)bounds.Height));
+            canvas.DrawImage(image, srcRect, dstRect, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None), paint);
+            canvas.Restore();
         }
-        catch (Exception ex)
+
+        private bool InitializeOnGlThread(GRContext grContext)
+        {
+            try
+            {
+                var extensions = GLES20.GlGetString(GLES20.GlExtensions) ?? string.Empty;
+                if (!extensions.Contains("GL_OES_EGL_image_external", StringComparison.Ordinal))
+                    return false;
+
+                int[] ids = new int[1];
+                GLES20.GlGenTextures(1, ids, 0);
+                if (ids[0] == 0) return false;
+
+                GLES20.GlBindTexture(ExternalTexture, ids[0]);
+                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMinFilter, GLES20.GlLinear);
+                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMagFilter, GLES20.GlLinear);
+                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapS, GLES20.GlClampToEdge);
+                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapT, GLES20.GlClampToEdge);
+                GLES20.GlBindTexture(ExternalTexture, 0);
+                grContext.ResetContext();
+
+                var st = new SurfaceTexture(ids[0]);
+                var fl = new DirectFrameListener(this);
+                st.SetOnFrameAvailableListener(fl);
+                var s = new Surface(st);
+
+                int current;
+                lock (sync)
+                {
+                    textureId = ids[0];
+                    texture = st;
+                    listener = fl;
+                    surface = s;
+                    initialized = true;
+                    Volatile.Write(ref active, 1);
+                    current = Interlocked.Increment(ref generation);
+                }
+
+                DispatchToUi(() =>
+                {
+                    if (Volatile.Read(ref active) != 0 && current == Volatile.Read(ref generation))
+                        owner.SetSurface(s, "GPU (Skia OES direct)");
+                });
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void TriggerFallback()
+        {
+            if (failedOrFallback) return;
+            failedOrFallback = true;
+            DispatchToUi(host.ActivateFallback);
+        }
+
+        private sealed class DirectFrameListener(DirectOesState state) : Java.Lang.Object, SurfaceTexture.IOnFrameAvailableListener
+        {
+            public void OnFrameAvailable(SurfaceTexture? surfaceTexture)
+            {
+                if (Volatile.Read(ref state.active) == 0) return;
+                if (Interlocked.Exchange(ref state.pending, 1) != 0) return;
+                int current = Volatile.Read(ref state.generation);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (Volatile.Read(ref state.active) != 0 && current == Volatile.Read(ref state.generation))
+                        state.host.InvalidateVisual();
+                }, DispatcherPriority.Render);
+            }
+        }
+    }
+
+    private sealed class DirectOesDrawOperation(Avalonia.Rect bounds, DirectOesState state, Stretch stretch) : ICustomDrawOperation
+    {
+        public Avalonia.Rect Bounds { get; } = bounds;
+        public bool Equals(ICustomDrawOperation? other) => false;
+        public bool HitTest(Avalonia.Point p) => Bounds.Contains(p);
+        public void Render(ImmediateDrawingContext context) => state.RenderToSkia(context, Bounds, stretch);
+        public void Dispose() { }
+    }
+
+    private sealed class AndroidVideoSurface(AndroidVideoPlayer owner) : OpenGlControlBase
+    {
+        private const int GlCullFaceCap = 0x0B44;
+        private SurfaceTexture? texture;
+        private Surface? surface;
+        private FrameListener? listener;
+        private FloatBuffer? vertices;
+        private int textureId, program, position, texCoord, matrixUniform;
+        private int active, pending, generation;
+        private bool hasFrame, hasVideoSize;
+        private readonly float[] transform = new float[16];
+
+        public double RenderScaling { get; set; } = 1;
+
+        public void SetHasVideoSize(bool value)
+        {
+            if (hasVideoSize == value) return;
+            hasVideoSize = value;
+            RequestNextFrameRendering();
+        }
+
+        public void ClearFrame()
+        {
+            hasFrame = false;
+            Interlocked.Exchange(ref pending, 0);
+            RequestNextFrameRendering();
+        }
+
+        public void Stop()
+        {
+            Interlocked.Increment(ref generation);
+            Volatile.Write(ref active, 0);
+            texture?.SetOnFrameAvailableListener(null);
+        }
+
+        protected override void OnOpenGlInit(GlInterface gl)
+        {
+            try
+            {
+                int[] ids = new int[1];
+                GLES20.GlGenTextures(1, ids, 0);
+                textureId = ids[0];
+                GLES20.GlBindTexture(ExternalTexture, textureId);
+                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMinFilter, GLES20.GlLinear);
+                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMagFilter, GLES20.GlLinear);
+                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapS, GLES20.GlClampToEdge);
+                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapT, GLES20.GlClampToEdge);
+                texture = new SurfaceTexture(textureId);
+                listener = new FrameListener(this);
+                texture.SetOnFrameAvailableListener(listener);
+                surface = new Surface(texture);
+                program = BuildProgram();
+                position = GLES20.GlGetAttribLocation(program, "position");
+                texCoord = GLES20.GlGetAttribLocation(program, "texCoord");
+                matrixUniform = GLES20.GlGetUniformLocation(program, "transform");
+                float[] data = [-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1];
+                vertices = ByteBuffer.AllocateDirect(data.Length * 4)!.Order(ByteOrder.NativeOrder()!)!.AsFloatBuffer()!;
+                vertices.Put(data);
+                vertices.Position(0);
+                Volatile.Write(ref active, 1);
+                int current = Interlocked.Increment(ref generation);
+                var readySurface = surface;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (Volatile.Read(ref active) != 0 && current == Volatile.Read(ref generation))
+                        owner.SetSurface(readySurface, "GPU (OpenGL ES SurfaceTexture)");
+                });
+            }
+            catch (Exception ex)
+            {
+                Cleanup(deleteGl: true);
+                Dispatcher.UIThread.Post(() => owner.SurfaceFailed(ex));
+            }
+        }
+
+        protected override void OnOpenGlRender(GlInterface gl, int fb)
+        {
+            if (texture is null || vertices is null || program == 0) return;
+            try
+            {
+                if (Interlocked.Exchange(ref pending, 0) != 0)
+                {
+                    texture.UpdateTexImage();
+                    texture.GetTransformMatrix(transform);
+                    hasFrame = true;
+                }
+
+                GLES20.GlBindFramebuffer(GLES20.GlFramebuffer, fb);
+                var scaling = RenderScaling > 0 ? RenderScaling : 1;
+                var width = Math.Max(1, (int)Math.Round(Bounds.Width * scaling));
+                var height = Math.Max(1, (int)Math.Round(Bounds.Height * scaling));
+
+                GLES20.GlViewport(0, 0, width, height);
+                GLES20.GlDisable(GLES20.GlScissorTest);
+                GLES20.GlDisable(GLES20.GlDepthTest);
+                GLES20.GlDisable(GLES20.GlBlend);
+                GLES20.GlDisable(GlCullFaceCap);
+                GLES20.GlClearColor(0, 0, 0, 1);
+                GLES20.GlClear(GLES20.GlColorBufferBit);
+                if (!hasFrame || !hasVideoSize) return;
+
+                GLES20.GlUseProgram(program);
+                GLES20.GlActiveTexture(GLES20.GlTexture0);
+                GLES20.GlBindTexture(ExternalTexture, textureId);
+                GLES20.GlUniformMatrix4fv(matrixUniform, 1, false, transform, 0);
+                vertices.Position(0);
+                GLES20.GlVertexAttribPointer(position, 2, GLES20.GlFloat, false, 16, vertices);
+                vertices.Position(2);
+                GLES20.GlVertexAttribPointer(texCoord, 2, GLES20.GlFloat, false, 16, vertices);
+                GLES20.GlEnableVertexAttribArray(position);
+                GLES20.GlEnableVertexAttribArray(texCoord);
+                GLES20.GlDrawArrays(GLES20.GlTriangleStrip, 0, 4);
+                GLES20.GlDisableVertexAttribArray(position);
+                GLES20.GlDisableVertexAttribArray(texCoord);
+                GLES20.GlBindTexture(ExternalTexture, 0);
+                GLES20.GlUseProgram(0);
+            }
+            catch (Exception ex)
+            {
+                Stop();
+                Dispatcher.UIThread.Post(() => owner.SurfaceFailed(ex));
+            }
+        }
+
+        protected override void OnOpenGlDeinit(GlInterface gl) => Cleanup(deleteGl: true);
+
+        protected override void OnOpenGlLost()
+        {
+            Cleanup(deleteGl: false);
+            DispatchToUi(() => owner.SurfaceFailed(new InvalidOperationException("The OpenGL video context was lost.")));
+        }
+
+        private void Cleanup(bool deleteGl)
         {
             Stop();
-            Dispatcher.UIThread.Post(() => owner.SurfaceFailed(ex));
-        }
-    }
-
-    protected override void OnOpenGlDeinit(GlInterface gl) => Cleanup(deleteGl: true);
-    protected override void OnOpenGlLost()
-    {
-        Cleanup(deleteGl: false);
-        owner.SurfaceFailed(new InvalidOperationException("The OpenGL video context was lost."));
-    }
-
-    private void Cleanup(bool deleteGl)
-    {
-        Stop();
-        owner.SetSurface(null);
-        surface?.Release();
-        texture?.Release();
-        surface?.Dispose();
-        texture?.Dispose();
-        listener?.Dispose();
-        vertices?.Dispose();
-        surface = null;
-        texture = null;
-        listener = null;
-        vertices = null;
-        hasFrame = false;
-        if (deleteGl)
-        {
-            if (program != 0) GLES20.GlDeleteProgram(program);
-            if (textureId != 0) GLES20.GlDeleteTextures(1, [textureId], 0);
-        }
-        program = textureId = 0;
-    }
-
-    private static int BuildProgram()
-    {
-        const string vertex = "attribute vec4 position; attribute vec4 texCoord; uniform mat4 transform; varying vec2 uv; void main(){ gl_Position=position; uv=(transform*texCoord).xy; }";
-        const string fragment = "#extension GL_OES_EGL_image_external : require\nprecision mediump float; varying vec2 uv; uniform samplerExternalOES image; void main(){ gl_FragColor=texture2D(image,uv); }";
-        static int Compile(int kind, string source)
-        {
-            int shader = GLES20.GlCreateShader(kind);
-            GLES20.GlShaderSource(shader, source);
-            GLES20.GlCompileShader(shader);
-            int[] status = new int[1];
-            GLES20.GlGetShaderiv(shader, GLES20.GlCompileStatus, status, 0);
-            if (status[0] == 0)
+            var oldSurface = surface;
+            var oldTexture = texture;
+            var oldListener = listener;
+            var oldVertices = vertices;
+            surface = null;
+            texture = null;
+            listener = null;
+            vertices = null;
+            hasFrame = false;
+            if (deleteGl)
             {
-                var message = GLES20.GlGetShaderInfoLog(shader);
-                GLES20.GlDeleteShader(shader);
-                throw new InvalidOperationException(message);
+                if (program != 0) GLES20.GlDeleteProgram(program);
+                if (textureId != 0) GLES20.GlDeleteTextures(1, [textureId], 0);
             }
-            return shader;
-        }
-        int vs = Compile(GLES20.GlVertexShader, vertex);
-        int fs = 0, result = 0;
-        try
-        {
-            fs = Compile(GLES20.GlFragmentShader, fragment);
-            result = GLES20.GlCreateProgram();
-            GLES20.GlAttachShader(result, vs);
-            GLES20.GlAttachShader(result, fs);
-            GLES20.GlLinkProgram(result);
-            int[] linked = new int[1];
-            GLES20.GlGetProgramiv(result, GLES20.GlLinkStatus, linked, 0);
-            if (linked[0] == 0) throw new InvalidOperationException(GLES20.GlGetProgramInfoLog(result));
-            return result;
-        }
-        catch
-        {
-            if (result != 0) GLES20.GlDeleteProgram(result);
-            throw;
-        }
-        finally
-        {
-            GLES20.GlDeleteShader(vs);
-            if (fs != 0) GLES20.GlDeleteShader(fs);
-        }
-    }
+            program = textureId = 0;
 
-    private sealed class FrameListener(AndroidVideoVisual owner) : Java.Lang.Object, SurfaceTexture.IOnFrameAvailableListener
-    {
-        public void OnFrameAvailable(SurfaceTexture? surfaceTexture)
-        {
-            if (Volatile.Read(ref owner.active) == 0) return;
-            if (Interlocked.Exchange(ref owner.pending, 1) != 0) return;
-            int current = Volatile.Read(ref owner.generation);
-            Dispatcher.UIThread.Post(() =>
+            DispatchToUi(() =>
             {
-                if (Volatile.Read(ref owner.active) != 0 && current == Volatile.Read(ref owner.generation))
-                    owner.RequestNextFrameRendering();
+                owner.SetSurface(null);
+                oldSurface?.Release();
+                oldTexture?.Release();
+                oldSurface?.Dispose();
+                oldTexture?.Dispose();
+                oldListener?.Dispose();
+                oldVertices?.Dispose();
             });
+        }
+
+        private static int BuildProgram()
+        {
+            const string vertex = "attribute vec4 position; attribute vec4 texCoord; uniform mat4 transform; varying vec2 uv; void main(){ gl_Position=position; uv=(transform*texCoord).xy; }";
+            const string fragment = "#extension GL_OES_EGL_image_external : require\nprecision mediump float; varying vec2 uv; uniform samplerExternalOES image; void main(){ gl_FragColor=texture2D(image,uv); }";
+            static int Compile(int kind, string source)
+            {
+                int shader = GLES20.GlCreateShader(kind);
+                GLES20.GlShaderSource(shader, source);
+                GLES20.GlCompileShader(shader);
+                int[] status = new int[1];
+                GLES20.GlGetShaderiv(shader, GLES20.GlCompileStatus, status, 0);
+                if (status[0] == 0)
+                {
+                    var message = GLES20.GlGetShaderInfoLog(shader);
+                    GLES20.GlDeleteShader(shader);
+                    throw new InvalidOperationException(message);
+                }
+                return shader;
+            }
+            int vs = Compile(GLES20.GlVertexShader, vertex);
+            int fs = 0, result = 0;
+            try
+            {
+                fs = Compile(GLES20.GlFragmentShader, fragment);
+                result = GLES20.GlCreateProgram();
+                GLES20.GlAttachShader(result, vs);
+                GLES20.GlAttachShader(result, fs);
+                GLES20.GlLinkProgram(result);
+                int[] linked = new int[1];
+                GLES20.GlGetProgramiv(result, GLES20.GlLinkStatus, linked, 0);
+                if (linked[0] == 0) throw new InvalidOperationException(GLES20.GlGetProgramInfoLog(result));
+                return result;
+            }
+            catch
+            {
+                if (result != 0) GLES20.GlDeleteProgram(result);
+                throw;
+            }
+            finally
+            {
+                GLES20.GlDeleteShader(vs);
+                if (fs != 0) GLES20.GlDeleteShader(fs);
+            }
+        }
+
+        private sealed class FrameListener(AndroidVideoSurface owner) : Java.Lang.Object, SurfaceTexture.IOnFrameAvailableListener
+        {
+            public void OnFrameAvailable(SurfaceTexture? surfaceTexture)
+            {
+                if (Volatile.Read(ref owner.active) == 0) return;
+                if (Interlocked.Exchange(ref owner.pending, 1) != 0) return;
+                int current = Volatile.Read(ref owner.generation);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (Volatile.Read(ref owner.active) != 0 && current == Volatile.Read(ref owner.generation))
+                        owner.RequestNextFrameRendering();
+                });
+            }
         }
     }
 }

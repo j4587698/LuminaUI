@@ -13,7 +13,11 @@ namespace LuminaUI.Video.Android;
 /// <summary>ExoPlayer backend. All members must be used on the Avalonia UI thread.</summary>
 public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 {
+    private const int ExoStateBuffering = 2;
+    private const int ExoStateReady = 3;
+    private const int ExoStateEnded = 4;
     private readonly IExoPlayer player;
+    private readonly PlayerListener playerListener;
     private readonly DispatcherTimer timer;
     private AndroidVideoVisual? visual;
     private Uri? source;
@@ -33,9 +37,10 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             ?? throw new InvalidOperationException("Could not create ExoPlayer.");
         player.SetAudioAttributes(AndroidX.Media3.Common.AudioAttributes.Default, true);
         player.SetHandleAudioBecomingNoisy(true);
-        timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+        playerListener = new PlayerListener(this);
+        player.AddListener(playerListener);
+        timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
         timer.Tick += Tick;
-        timer.Start();
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -60,7 +65,12 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             SetDuration(null);
             SetBuffering(0);
             Notify();
-            if (value is null) { SetState(VideoPlaybackState.Empty); return; }
+            if (value is null)
+            {
+                SetState(VideoPlaybackState.Empty);
+                UpdateTimerState();
+                return;
+            }
             try
             {
                 if (surfaceError is not null)
@@ -74,6 +84,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 player.SetMediaItem(MediaItem.FromUri(uri));
                 SetState(VideoPlaybackState.Opening);
                 player.Prepare();
+                UpdateTimerState();
             }
             catch (Exception ex) { Fail(ex.Message, ex); }
         }
@@ -84,6 +95,8 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     public TimeSpan? Duration => duration;
     public double BufferingProgress => buffering;
     public Bitmap? Frame => null;
+    public bool CanPause => source is not null && state != VideoPlaybackState.Failed;
+    public bool CanSeek => source is not null && state != VideoPlaybackState.Failed && player.IsCurrentMediaItemSeekable;
     public string RenderingMode => renderingMode;
     public double Volume
     {
@@ -122,8 +135,17 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
         stopped = false;
         player.Play();
+        UpdateTimerState();
     }
-    public void Pause() { VerifySource(); player.Pause(); stopped = false; }
+
+    public void Pause()
+    {
+        VerifySource();
+        player.Pause();
+        stopped = false;
+        UpdateTimerState();
+    }
+
     public void Stop()
     {
         VerifySource();
@@ -134,7 +156,9 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         ended = false;
         SetPosition(TimeSpan.Zero);
         SetState(VideoPlaybackState.Stopped);
+        UpdateTimerState();
     }
+
     public void Seek(TimeSpan value)
     {
         VerifySource();
@@ -144,6 +168,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         ended = stopped = false;
         SetPosition(value);
         if (state == VideoPlaybackState.Ended) SetState(VideoPlaybackState.Paused);
+        UpdateTimerState();
     }
 
     public Control CreateVideoVisual()
@@ -151,18 +176,33 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         Verify();
         if (visual is not null) throw new InvalidOperationException("The player already has a video visual.");
         surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
-        return visual = new AndroidVideoVisual(this);
+        visual = new AndroidVideoVisual(this);
+        var size = player.VideoSize;
+        if (size is not null && size.Width > 0 && size.Height > 0)
+            visual.SetVideoSize(size.Width, size.Height, size.PixelWidthHeightRatio);
+        UpdateTimerState();
+        return visual;
     }
+
     public void SetVideoStretch(Stretch stretch) { Verify(); if (visual is not null) visual.Stretch = stretch; }
 
-    internal void SetSurface(Surface? surface)
+    public void DetachVideoVisual()
+    {
+        if (disposed || visual is null) return;
+        visual.Stop();
+        visual = null;
+        player.ClearVideoSurface();
+        UpdateTimerState();
+    }
+
+    internal void SetSurface(Surface? surface, string? mode = null)
     {
         if (disposed) return;
         player.SetVideoSurface(surface);
         if (surface is not null)
         {
             surfaceError = null;
-            renderingMode = "GPU (OpenGL ES SurfaceTexture)";
+            renderingMode = mode ?? "GPU (OpenGL ES SurfaceTexture)";
             Notify(nameof(RenderingMode));
         }
         else
@@ -171,7 +211,9 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
             Notify(nameof(RenderingMode));
         }
+        UpdateTimerState();
     }
+
     internal void SurfaceFailed(Exception exception)
     {
         if (!disposed)
@@ -182,9 +224,67 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
     }
 
+    private void SyncPlayerState()
+    {
+        if (disposed || source is null || state == VideoPlaybackState.Failed) return;
+        if (player.PlayerError is { } error)
+        {
+            Fail(error.Message ?? "Android playback failed.", error);
+            return;
+        }
+        SetPosition(TimeSpan.FromMilliseconds(Math.Max(0, player.CurrentPosition)));
+        var milliseconds = player.Duration;
+        SetDuration(milliseconds > 0 ? TimeSpan.FromMilliseconds(milliseconds) : null);
+        SetBuffering(Math.Clamp(player.BufferedPercentage / 100.0, 0, 1));
+        var size = player.VideoSize;
+        if (size is not null && size.Width > 0 && size.Height > 0)
+            visual?.SetVideoSize(size.Width, size.Height, size.PixelWidthHeightRatio);
+
+        switch (player.PlaybackState)
+        {
+            case ExoStateBuffering:
+                SetState(VideoPlaybackState.Opening);
+                break;
+            case ExoStateReady:
+                if (!opened)
+                {
+                    opened = true;
+                    Notify(nameof(CanSeek));
+                    Opened?.Invoke(this, EventArgs.Empty);
+                }
+                SetState(stopped ? VideoPlaybackState.Stopped : player.IsPlaying ? VideoPlaybackState.Playing : VideoPlaybackState.Paused);
+                break;
+            case ExoStateEnded:
+                SetState(VideoPlaybackState.Ended);
+                if (!ended) { ended = true; Ended?.Invoke(this, EventArgs.Empty); }
+                break;
+        }
+        UpdateTimerState();
+    }
+
+    private void UpdateTimerState()
+    {
+        if (disposed)
+        {
+            timer.Stop();
+            return;
+        }
+
+        bool waitingForSurface = visual is not null && renderingMode == "OpenGL ES (initializing)" && state != VideoPlaybackState.Failed;
+        bool activePlayback = source is not null && state is VideoPlaybackState.Opening or VideoPlaybackState.Playing;
+        if (waitingForSurface || activePlayback)
+            timer.Start();
+        else
+            timer.Stop();
+    }
+
     private void Tick(object? sender, EventArgs e)
     {
-        if (disposed || state == VideoPlaybackState.Failed) return;
+        if (disposed || state == VideoPlaybackState.Failed)
+        {
+            timer.Stop();
+            return;
+        }
         try
         {
             if (visual is not null && renderingMode == "OpenGL ES (initializing)" && DateTimeOffset.UtcNow >= surfaceDeadline)
@@ -192,29 +292,12 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 SurfaceFailed(new InvalidOperationException("The Avalonia OpenGL video surface did not initialize within 15 seconds."));
                 return;
             }
-            if (source is null) return;
-            if (player.PlayerError is { } error) { Fail(error.Message ?? "Android playback failed.", error); return; }
-            SetPosition(TimeSpan.FromMilliseconds(Math.Max(0, player.CurrentPosition)));
-            var milliseconds = player.Duration;
-            SetDuration(milliseconds > 0 ? TimeSpan.FromMilliseconds(milliseconds) : null);
-            SetBuffering(Math.Clamp(player.BufferedPercentage / 100.0, 0, 1));
-            var size = player.VideoSize;
-            if (size is not null)
-                visual?.SetVideoSize(size.Width, size.Height, size.PixelWidthHeightRatio);
-            switch (player.PlaybackState)
+            if (source is null)
             {
-                case 2:
-                    SetState(VideoPlaybackState.Opening);
-                    break;
-                case 3:
-                    if (!opened) { opened = true; Opened?.Invoke(this, EventArgs.Empty); }
-                    SetState(stopped ? VideoPlaybackState.Stopped : player.IsPlaying ? VideoPlaybackState.Playing : VideoPlaybackState.Paused);
-                    break;
-                case 4:
-                    SetState(VideoPlaybackState.Ended);
-                    if (!ended) { ended = true; Ended?.Invoke(this, EventArgs.Empty); }
-                    break;
+                UpdateTimerState();
+                return;
             }
+            SyncPlayerState();
         }
         catch (Exception ex) { Fail(ex.Message, ex); }
     }
@@ -226,7 +309,12 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private void SetPosition(TimeSpan value) { if (position != value) { position = value; Notify(nameof(Position)); } }
     private void SetDuration(TimeSpan? value) { if (duration != value) { duration = value; Notify(nameof(Duration)); } }
     private void SetBuffering(double value) { if (buffering != value) { buffering = value; Notify(nameof(BufferingProgress)); } }
-    private void Fail(string message, Exception? ex) { SetState(VideoPlaybackState.Failed); Error?.Invoke(this, new VideoErrorEventArgs(message, ex)); }
+    private void Fail(string message, Exception? ex)
+    {
+        SetState(VideoPlaybackState.Failed);
+        UpdateTimerState();
+        Error?.Invoke(this, new VideoErrorEventArgs(message, ex));
+    }
 
     public void Dispose()
     {
@@ -234,10 +322,29 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (disposed) return;
         disposed = true;
         timer.Stop();
+        timer.Tick -= Tick;
+        player.RemoveListener(playerListener);
+        playerListener.Dispose();
         visual?.Stop();
         visual = null;
         player.ClearVideoSurface();
         player.Release();
         player.Dispose();
+    }
+
+    private sealed class PlayerListener(AndroidVideoPlayer owner) : Java.Lang.Object, IPlayerListener
+    {
+        public void OnPlaybackStateChanged(int playbackState) => owner.SyncPlayerState();
+        public void OnIsPlayingChanged(bool isPlaying) => owner.SyncPlayerState();
+        public void OnPlayerError(PlaybackException? error)
+        {
+            if (!owner.disposed)
+                owner.Fail(error?.Message ?? "Android playback failed.", error);
+        }
+        public void OnVideoSizeChanged(VideoSize? videoSize)
+        {
+            if (!owner.disposed && videoSize is { Width: > 0, Height: > 0 })
+                owner.visual?.SetVideoSize(videoSize.Width, videoSize.Height, videoSize.PixelWidthHeightRatio);
+        }
     }
 }
