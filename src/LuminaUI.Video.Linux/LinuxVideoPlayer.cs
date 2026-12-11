@@ -1,97 +1,187 @@
 using System.ComponentModel;
-using System.Reflection;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Avalonia.OpenGL;
 using Avalonia.Platform;
 using Avalonia.Threading;
-using LibVLCSharp.Shared;
 
 namespace LuminaUI.Video.Linux;
 
-/// <summary>Linux LibVLC player. All public members and events use the Avalonia UI thread.</summary>
+/// <summary>Linux libmpv player with OpenGL hardware-accelerated rendering and automatic software fallback. All public members and events use the Avalonia UI thread.</summary>
 public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 {
-    private static readonly Lazy<bool> NativeResolver = new(RegisterNativeResolver);
-    private readonly LibVLC libVlc;
-    private readonly MediaPlayer player;
-    private readonly DispatcherTimer timer;
-    // Strict lock ordering when both are taken: displayLock -> swapLock.
-    // LibVLC video callbacks only ever take swapLock for nanosecond pointer swaps.
-    private readonly object displayLock = new();
-    private readonly object swapLock = new();
+    private const int MaxDimension = 8192;
+    private const long MaxFrameBytes = 128L * 1024 * 1024;
+    private const int GlColorBufferBit = 0x00004000;
+
+    private const ulong PropDuration = 1;
+    private const ulong PropPause = 2;
+    private const ulong PropEofReached = 3;
+    private const ulong PropHwdecCurrent = 4;
+    private const ulong PropDemuxerCacheTime = 5;
+    private const ulong PropPausedForCache = 6;
+
+    private readonly DispatcherTimer positionTimer;
+    private readonly Lock renderLock = new();
+
+    private IntPtr mpv;
+    private IntPtr glRenderCtx;
+    private IntPtr swRenderCtx;
+    private GlInterface? activeGl;
     private LinuxVideoVisual? visual;
-    private void* writeBuffer;
-    private void* readyBuffer;
-    private void* readBuffer;
-    private int width, height, visibleWidth, visibleHeight;
-    private int pitch, uvPitch, ySizeBytes, uvSizeBytes;
-    private bool bufferIsYuv;
-    private bool hasNewFrame;
-    private bool hasDisplayedFrame;
-    private int framePumpScheduled;
-    private int pausedFramesAllowed;
-    private volatile bool suppressPausedRedraws;
-    private volatile bool preferGpuYuv;
-    private int playbackError;
-    private int playbackEnded;
-    private string? frameError;
-    private float buffering;
-    private double reportedBuffering;
+    private LinuxVideoVisual? glVisual;
+
+    // Pinned delegate references so GC never collects native callbacks.
+    private readonly MpvNative.MpvWakeupCallbackFn wakeupCallback;
+    private readonly MpvNative.MpvGetProcAddressFn getProcAddressCallback;
+    private readonly MpvNative.MpvRenderUpdateFn glUpdateCallback;
+    private readonly MpvNative.MpvRenderUpdateFn swUpdateCallback;
+
+    private int wakeupQueued;
+    private int swFrameQueued;
+
     private Uri? source;
-    private VideoPlaybackState state;
+    private VideoPlaybackState state = VideoPlaybackState.Empty;
     private TimeSpan position;
     private TimeSpan? duration;
-    private TimeSpan? pendingSeek;
-    private WriteableBitmap? bitmap;
-    private string renderingMode = "CPU (LibVLC triple-buffered callbacks)";
-    private double volume = 1;
-    private bool muted, audioSettingsApplied, disposed, opened, ended, stopped;
+    private double bufferingProgress;
+    private double volume = 1.0;
+    private bool isMuted;
+    private Stretch videoStretch = Stretch.Uniform;
+    private WriteableBitmap? frame;
+    private string renderingMode = "GPU (libmpv OpenGL)";
+    private string? activeHwdec;
 
-    public delegate bool YuvFrameCallback(
-        void* yPtr, void* uPtr, void* vPtr,
-        int width, int height, int visibleWidth, int visibleHeight,
-        int yPitch, int uvPitch, bool hasNewFrame);
+    private int playbackGeneration;
+    private long activeEntryId = -1;
+    private bool openedForCurrentSource;
+    private bool stopRequested;
+    private bool fileLoadedInMpv;
+    private bool pendingPlayAfterRendererInit;
+    private bool disposed;
+    private bool pendingMpvDestroyOnGlDeinit;
 
     public LinuxVideoPlayer()
     {
-        Dispatcher.UIThread.VerifyAccess();
         if (!OperatingSystem.IsLinux())
-            throw new PlatformNotSupportedException("The LibVLC backend is supported on Linux only.");
+            throw new PlatformNotSupportedException("The libmpv backend is supported on Linux only.");
 
         try
         {
-            _ = NativeResolver.Value;
-            Core.Initialize();
-            libVlc = new LibVLC();
+            MpvNative.EnsureLoaded();
         }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or VLCException)
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
-            throw new InvalidOperationException("VLC/LibVLC 3 is unavailable. Install VLC and the LibVLC runtime and plugins for your Linux distribution.", ex);
+            throw new InvalidOperationException(
+                "libmpv is unavailable. Install libmpv (for example: sudo apt install libmpv2) for your Linux distribution.", ex);
         }
 
-        MediaPlayer? createdPlayer = null;
+        mpv = MpvNative.mpv_create();
+        if (mpv == IntPtr.Zero)
+        {
+            throw new InvalidOperationException(
+                "Could not create libmpv instance. Ensure libmpv is installed and LC_NUMERIC is set to C.");
+        }
+
         try
         {
-            player = createdPlayer = new MediaPlayer(libVlc);
-            player.SetVideoFormatCallbacks(ConfigureFrame, ReleaseFrame);
-            player.SetVideoCallbacks(LockFrame, UnlockFrame, DisplayFrame);
-            player.Buffering += OnBuffering;
-            player.EncounteredError += OnEncounteredError;
-            player.EndReached += OnEndReached;
-            timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-            timer.Tick += Tick;
+            MpvNative.mpv_set_option_string(mpv, "vo", "libmpv");
+            MpvNative.mpv_set_option_string(mpv, "hwdec", "no");
+            MpvNative.mpv_set_option_string(mpv, "keep-open", "yes");
+            MpvNative.mpv_set_option_string(mpv, "idle", "yes");
+            MpvNative.mpv_set_option_string(mpv, "terminal", "no");
+            MpvNative.mpv_set_option_string(mpv, "osc", "no");
+            MpvNative.mpv_set_option_string(mpv, "osd-level", "0");
+            MpvNative.mpv_set_option_string(mpv, "audio-fallback-to-null", "yes");
+            MpvNative.mpv_set_option_string(mpv, "video-timing-offset", "0");
+
+            var initErr = MpvNative.mpv_initialize(mpv);
+            if (initErr < 0)
+                throw new InvalidOperationException($"libmpv initialization failed: {MpvNative.GetErrorString(initErr)}");
+
+            MpvNative.mpv_observe_property(mpv, PropDuration, "duration", MpvNative.MPV_FORMAT_DOUBLE);
+            MpvNative.mpv_observe_property(mpv, PropPause, "pause", MpvNative.MPV_FORMAT_FLAG);
+            MpvNative.mpv_observe_property(mpv, PropEofReached, "eof-reached", MpvNative.MPV_FORMAT_FLAG);
+            MpvNative.mpv_observe_property(mpv, PropHwdecCurrent, "hwdec-current", MpvNative.MPV_FORMAT_STRING);
+            MpvNative.mpv_observe_property(mpv, PropDemuxerCacheTime, "demuxer-cache-time", MpvNative.MPV_FORMAT_DOUBLE);
+            MpvNative.mpv_observe_property(mpv, PropPausedForCache, "paused-for-cache", MpvNative.MPV_FORMAT_FLAG);
+
+            wakeupCallback = OnMpvWakeup;
+            getProcAddressCallback = GetGlProcAddress;
+            glUpdateCallback = OnGlRenderUpdate;
+            swUpdateCallback = OnSwRenderUpdate;
+
+            MpvNative.mpv_set_wakeup_callback(
+                mpv,
+                Marshal.GetFunctionPointerForDelegate(wakeupCallback),
+                IntPtr.Zero);
+
+            ApplyAudioSettings();
+            ApplyStretchSettings();
+
+            positionTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+            positionTimer.Tick += OnPositionTimerTick;
         }
         catch
         {
-            createdPlayer?.Dispose();
-            libVlc.Dispose();
+            if (mpv != IntPtr.Zero)
+            {
+                MpvNative.mpv_terminate_destroy(mpv);
+                mpv = IntPtr.Zero;
+            }
             throw;
         }
     }
+
+    public Uri? Source
+    {
+        get => source;
+        set
+        {
+            ThrowIfDisposed();
+            SetSource(value);
+        }
+    }
+
+    public VideoPlaybackState State => state;
+    public TimeSpan Position => position;
+    public TimeSpan? Duration => duration;
+    public double BufferingProgress => bufferingProgress;
+
+    public double Volume
+    {
+        get => volume;
+        set
+        {
+            ThrowIfDisposed();
+            var clamped = Math.Clamp(value, 0, 1);
+            if (Math.Abs(volume - clamped) < 0.0001) return;
+            volume = clamped;
+            ApplyAudioSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public bool IsMuted
+    {
+        get => isMuted;
+        set
+        {
+            ThrowIfDisposed();
+            if (isMuted == value) return;
+            isMuted = value;
+            ApplyAudioSettings();
+            OnPropertyChanged();
+        }
+    }
+
+    public Bitmap? Frame => frame;
+    public string RenderingMode => renderingMode;
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public event EventHandler? FrameChanged;
@@ -99,719 +189,925 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     public event EventHandler? Ended;
     public event EventHandler<VideoErrorEventArgs>? Error;
 
-    public Uri? Source
+    Control IVisualVideoPlayer.CreateVideoVisual()
     {
-        get => source;
-        set
-        {
-            Verify();
-            if (Equals(source, value) && state != VideoPlaybackState.Failed) return;
-            player.Stop();
-            player.Media = null;
-            ClearBitmap();
-            source = value;
-            opened = ended = stopped = audioSettingsApplied = false;
-            pendingSeek = null;
-            buffering = 0;
-            reportedBuffering = 0;
-            suppressPausedRedraws = false;
-            Interlocked.Exchange(ref pausedFramesAllowed, 1);
-            lock (swapLock)
-            {
-                hasNewFrame = false;
-                hasDisplayedFrame = false;
-            }
-            visual?.NotifyFrameAvailable();
-            Interlocked.Exchange(ref frameError, null);
-            Interlocked.Exchange(ref playbackError, 0);
-            Interlocked.Exchange(ref playbackEnded, 0);
-            SetPosition(TimeSpan.Zero);
-            SetDuration(null);
-            Notify(nameof(BufferingProgress));
-            Notify();
-            if (value is null)
-            {
-                SetState(VideoPlaybackState.Empty);
-                UpdateTimerState();
-                return;
-            }
-            try
-            {
-                if (!value.IsAbsoluteUri || !(value.IsFile || value.Scheme is "http" or "https"))
-                    throw new ArgumentException("Only absolute file, HTTP and HTTPS URIs are supported.");
-                if (value.IsFile && !File.Exists(value.LocalPath))
-                    throw new FileNotFoundException("Video file does not exist.", value.LocalPath);
-                using var media = new Media(libVlc, value);
-                player.Media = media;
-                SetState(VideoPlaybackState.Stopped);
-                UpdateTimerState();
-            }
-            catch (Exception ex) when (ex is ArgumentException or IOException or VLCException)
-            {
-                Fail(ex.Message, ex);
-            }
-        }
-    }
-
-    public VideoPlaybackState State => state;
-    public TimeSpan Position => position;
-    public TimeSpan? Duration => duration;
-    public double BufferingProgress => Math.Clamp(Volatile.Read(ref buffering) / 100.0, 0, 1);
-    public Bitmap? Frame => bitmap;
-    public bool CanPause => source is not null && player.CanPause;
-    public bool CanSeek => source is not null && player.IsSeekable;
-    public string RenderingMode => renderingMode;
-
-    public Control CreateVideoVisual()
-    {
-        Verify();
-        visual?.ReleaseResources();
+        ThrowIfDisposed();
         visual = new LinuxVideoVisual(this);
         return visual;
     }
 
-    public void SetVideoStretch(Stretch stretch)
-    {
-        Verify();
-        if (visual is not null) visual.Stretch = stretch;
-    }
-
-    public void DetachVideoVisual()
+    void IVisualVideoPlayer.SetVideoStretch(Stretch stretch)
     {
         if (disposed) return;
-        visual?.ReleaseResources();
+        videoStretch = stretch;
+        ApplyStretchSettings();
+        visual?.RequestRepaint();
+    }
+
+    void IVisualVideoPlayer.DetachVideoVisual()
+    {
         visual = null;
-        preferGpuYuv = false;
-    }
-
-    internal void SetGpuYuvEnabled(bool enabled)
-    {
-        if (disposed) return;
-        preferGpuYuv = enabled;
-        if (!enabled)
-            SetRenderingMode("CPU (LibVLC triple-buffered callbacks)");
-    }
-
-    internal bool WithLockedYuvFrame(YuvFrameCallback callback)
-    {
-        lock (displayLock)
-        {
-            void* src;
-            int w, h, visW, visH, yP, uvP, ySz, uvSz;
-            bool isNew;
-            lock (swapLock)
-            {
-                if (!bufferIsYuv || readBuffer is null || readyBuffer is null || width <= 0 || height <= 0)
-                    return false;
-
-                isNew = hasNewFrame;
-                if (hasNewFrame)
-                {
-                    var tmp = readBuffer;
-                    readBuffer = readyBuffer;
-                    readyBuffer = tmp;
-                    hasNewFrame = false;
-                    hasDisplayedFrame = true;
-                }
-                else if (!hasDisplayedFrame)
-                {
-                    return false;
-                }
-
-                src = readBuffer;
-                w = width;
-                h = height;
-                visW = visibleWidth > 0 ? visibleWidth : w;
-                visH = visibleHeight > 0 ? visibleHeight : h;
-                yP = pitch;
-                uvP = uvPitch;
-                ySz = ySizeBytes;
-                uvSz = uvSizeBytes;
-            }
-
-            var basePtr = (byte*)src;
-            return callback(basePtr, basePtr + ySz, basePtr + ySz + uvSz, w, h, visW, visH, yP, uvP, isNew);
-        }
-    }
-
-    private static bool RegisterNativeResolver()
-    {
-        try
-        {
-            NativeLibrary.SetDllImportResolver(typeof(LibVLC).Assembly, ResolveNativeLibrary);
-            return true;
-        }
-        catch (InvalidOperationException)
-        {
-            return false;
-        }
-    }
-
-    private static IntPtr ResolveNativeLibrary(string name, Assembly assembly, DllImportSearchPath? searchPath)
-        => name == "libvlc" && NativeLibrary.TryLoad("libvlc.so.5", assembly, searchPath, out var handle)
-            ? handle : IntPtr.Zero;
-
-    public double Volume
-    {
-        get => volume;
-        set
-        {
-            Verify();
-            if (!double.IsFinite(value) || value is < 0 or > 1) throw new ArgumentOutOfRangeException(nameof(value));
-            if (volume == value) return;
-            volume = value;
-            player.Volume = (int)Math.Round(value * 100);
-            Notify();
-        }
-    }
-
-    public bool IsMuted
-    {
-        get => muted;
-        set { Verify(); if (muted == value) return; muted = value; player.Mute = value; Notify(); }
     }
 
     public void Play()
     {
-        VerifySource();
-        if (state == VideoPlaybackState.Ended)
+        ThrowIfDisposed();
+        if (source is null)
         {
-            player.Stop();
-            ended = false;
-            audioSettingsApplied = false;
-            Interlocked.Exchange(ref playbackEnded, 0);
-            SetPosition(TimeSpan.Zero);
-            SetState(VideoPlaybackState.Opening);
-        }
-        else if (state == VideoPlaybackState.Stopped && !opened)
-        {
-            SetState(VideoPlaybackState.Opening);
-        }
-        stopped = false;
-        suppressPausedRedraws = false;
-        if (!player.Play())
-        {
-            Fail("LibVLC could not start playback.", null);
+            Fail("Cannot play because Source is not set.", null);
             return;
         }
+
+        EnsureRenderContextForPlayback();
+
+        if (state == VideoPlaybackState.Paused && fileLoadedInMpv)
+        {
+            MpvNative.SetFlag(mpv, "pause", false);
+            SetState(VideoPlaybackState.Playing);
+            return;
+        }
+
+        if (state == VideoPlaybackState.Ended && fileLoadedInMpv)
+        {
+            MpvNative.Command(mpv, "seek", "0", "absolute");
+            MpvNative.SetFlag(mpv, "pause", false);
+            SetPosition(TimeSpan.Zero);
+            SetState(VideoPlaybackState.Playing);
+            return;
+        }
+
+        // Start / restart loading from the beginning.
+        playbackGeneration++;
+        stopRequested = false;
+        fileLoadedInMpv = false;
+        SetState(VideoPlaybackState.Opening);
+
+        bool hasRenderContext;
+        lock (renderLock)
+        {
+            hasRenderContext = glRenderCtx != IntPtr.Zero || swRenderCtx != IntPtr.Zero;
+        }
+
+        if (!hasRenderContext)
+        {
+            // OpenGlControlBase.OnOpenGlInit runs on the first render pass; defer loadfile until the render context is ready.
+            pendingPlayAfterRendererInit = true;
+            return;
+        }
+
+        pendingPlayAfterRendererInit = false;
+        StartLoadFile();
+    }
+
+    private void StartLoadFile()
+    {
+        if (disposed || source is null || stopRequested)
+            return;
+
+        MpvNative.SetFlag(mpv, "pause", false);
         ApplyAudioSettings();
-        timer.Start();
+        ApplyStretchSettings();
+
+        var mediaArg = source.IsFile ? source.LocalPath : source.AbsoluteUri;
+        var err = MpvNative.Command(mpv, "loadfile", mediaArg, "replace");
+        if (err < 0)
+        {
+            Fail($"libmpv could not start playback: {MpvNative.GetErrorString(err)}", null);
+        }
     }
 
     public void Pause()
     {
-        VerifySource();
-        if (!player.CanPause) throw new NotSupportedException("The current source cannot be paused.");
-        player.SetPause(true);
-        stopped = false;
-        suppressPausedRedraws = true;
-        Interlocked.Exchange(ref pausedFramesAllowed, 0);
-        SetState(VideoPlaybackState.Paused);
-        UpdateTimerState();
+        ThrowIfDisposed();
+        if (state is VideoPlaybackState.Playing or VideoPlaybackState.Opening)
+        {
+            MpvNative.SetFlag(mpv, "pause", true);
+            SetState(VideoPlaybackState.Paused);
+        }
     }
 
     public void Stop()
     {
-        VerifySource();
-        pendingSeek = null;
-        suppressPausedRedraws = true;
-        Interlocked.Exchange(ref pausedFramesAllowed, 0);
-        if (state == VideoPlaybackState.Ended || !opened)
+        ThrowIfDisposed();
+        pendingPlayAfterRendererInit = false;
+        if (source is null)
         {
-            player.Stop();
-            Interlocked.Exchange(ref playbackEnded, 0);
-            stopped = true;
-            ended = false;
-            SetPosition(TimeSpan.Zero);
-            SetState(VideoPlaybackState.Stopped);
-            UpdateTimerState();
+            SetState(VideoPlaybackState.Empty);
             return;
         }
-        if (!player.IsSeekable || !player.CanPause) throw new NotSupportedException("The current source cannot be stopped and rewound.");
-        player.SetPause(true);
-        player.Time = 0;
-        Interlocked.Exchange(ref pausedFramesAllowed, 1);
-        stopped = true;
-        ended = false;
+
+        playbackGeneration++;
+        stopRequested = true;
+        fileLoadedInMpv = false;
+        activeEntryId = -1;
+        MpvNative.Command(mpv, "stop");
+        ClearSoftwareFrame();
         SetPosition(TimeSpan.Zero);
+        SetBufferingProgress(0);
         SetState(VideoPlaybackState.Stopped);
-        UpdateTimerState();
+        visual?.RequestRepaint();
     }
 
-    public void Seek(TimeSpan value)
+    public void Seek(TimeSpan target)
     {
-        VerifySource();
-        if (value < TimeSpan.Zero || (duration is { } d && value > d)) throw new ArgumentOutOfRangeException(nameof(value));
+        ThrowIfDisposed();
+        if (source is null) return;
+
+        var clamped = target < TimeSpan.Zero ? TimeSpan.Zero : target;
+        if (duration is { } d && clamped > d)
+            clamped = d;
+
+        if (!fileLoadedInMpv && state is VideoPlaybackState.Stopped or VideoPlaybackState.Failed)
+        {
+            SetPosition(clamped);
+            return;
+        }
+
+        var secondsText = clamped.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture);
         if (state == VideoPlaybackState.Ended)
         {
-            player.Stop();
-            ended = stopped = audioSettingsApplied = false;
-            suppressPausedRedraws = false;
-            Interlocked.Exchange(ref playbackEnded, 0);
-            pendingSeek = value;
-            SetPosition(value);
-            SetState(VideoPlaybackState.Opening);
-            if (!player.Play())
+            MpvNative.SetFlag(mpv, "pause", true);
+            MpvNative.Command(mpv, "seek", secondsText, "absolute");
+            SetPosition(clamped);
+            SetState(VideoPlaybackState.Paused);
+            return;
+        }
+
+        MpvNative.Command(mpv, "seek", secondsText, "absolute");
+        SetPosition(clamped);
+    }
+
+    internal bool AttachOpenGlRenderer(GlInterface gl, LinuxVideoVisual ownerVisual)
+    {
+        lock (renderLock)
+        {
+            if (disposed || mpv == IntPtr.Zero)
+                return false;
+
+            FreeSoftwareRenderContextLocked();
+            if (glRenderCtx != IntPtr.Zero)
             {
-                pendingSeek = null;
-                Fail("LibVLC could not restart playback for seeking.", null);
+                MpvNative.mpv_render_context_set_update_callback(glRenderCtx, IntPtr.Zero, IntPtr.Zero);
+                MpvNative.mpv_render_context_free(glRenderCtx);
+                glRenderCtx = IntPtr.Zero;
+            }
+
+            activeGl = gl;
+            glVisual = ownerVisual;
+
+            var apiTypePtr = Marshal.StringToCoTaskMemUTF8("opengl");
+            try
+            {
+                var initParams = new MpvNative.MpvOpenGlInitParams
+                {
+                    GetProcAddress = Marshal.GetFunctionPointerForDelegate(getProcAddressCallback),
+                    GetProcAddressCtx = IntPtr.Zero,
+                };
+
+                var parameters = stackalloc MpvNative.MpvRenderParam[3];
+                parameters[0] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_API_TYPE,
+                    Data = apiTypePtr,
+                };
+                parameters[1] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                    Data = (IntPtr)(&initParams),
+                };
+                parameters[2] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_INVALID,
+                    Data = IntPtr.Zero,
+                };
+
+                var err = MpvNative.mpv_render_context_create(out glRenderCtx, mpv, parameters);
+                if (err < 0 || glRenderCtx == IntPtr.Zero)
+                {
+                    glRenderCtx = IntPtr.Zero;
+                    activeGl = null;
+                    glVisual = null;
+                    return false;
+                }
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(apiTypePtr);
+            }
+
+            MpvNative.mpv_render_context_set_update_callback(
+                glRenderCtx,
+                Marshal.GetFunctionPointerForDelegate(glUpdateCallback),
+                IntPtr.Zero);
+
+            MpvNative.mpv_set_property_string(mpv, "hwdec", "auto-safe");
+        }
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (disposed) return;
+            ClearSoftwareFrame();
+            UpdateRenderingMode();
+            if (pendingPlayAfterRendererInit && !stopRequested && source is not null)
+            {
+                pendingPlayAfterRendererInit = false;
+                StartLoadFile();
+            }
+        });
+
+        return true;
+    }
+
+    internal void RenderOpenGlFrame(GlInterface gl, int fboId, int pixelWidth, int pixelHeight)
+    {
+        IntPtr ctx;
+        bool hasActiveMedia;
+        lock (renderLock)
+        {
+            ctx = glRenderCtx;
+            hasActiveMedia = !disposed && source is not null && state is VideoPlaybackState.Opening or VideoPlaybackState.Playing or VideoPlaybackState.Paused or VideoPlaybackState.Ended;
+            activeGl = gl;
+        }
+
+        if (ctx == IntPtr.Zero)
+            return;
+
+        if (!hasActiveMedia)
+        {
+            gl.ClearColor(0, 0, 0, 0);
+            gl.Clear(GlColorBufferBit);
+            return;
+        }
+
+        var flags = MpvNative.mpv_render_context_update(ctx);
+
+        var fbo = new MpvNative.MpvOpenGlFbo
+        {
+            Fbo = fboId,
+            Width = pixelWidth,
+            Height = pixelHeight,
+            InternalFormat = 0,
+        };
+        int flipY = 1;
+        int blockForTargetTime = 0;
+
+        var parameters = stackalloc MpvNative.MpvRenderParam[4];
+        parameters[0] = new MpvNative.MpvRenderParam
+        {
+            Type = MpvNative.MPV_RENDER_PARAM_OPENGL_FBO,
+            Data = (IntPtr)(&fbo),
+        };
+        parameters[1] = new MpvNative.MpvRenderParam
+        {
+            Type = MpvNative.MPV_RENDER_PARAM_FLIP_Y,
+            Data = (IntPtr)(&flipY),
+        };
+        parameters[2] = new MpvNative.MpvRenderParam
+        {
+            Type = MpvNative.MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+            Data = (IntPtr)(&blockForTargetTime),
+        };
+        parameters[3] = new MpvNative.MpvRenderParam
+        {
+            Type = MpvNative.MPV_RENDER_PARAM_INVALID,
+            Data = IntPtr.Zero,
+        };
+
+        MpvNative.mpv_render_context_render(ctx, parameters);
+        MpvNative.mpv_render_context_report_swap(ctx);
+
+        if ((flags & MpvNative.MPV_RENDER_UPDATE_FRAME) != 0)
+        {
+            // Keep FrameChanged listeners (e.g., frame counters or diagnostics) notified on new frames without touching WriteableBitmap.
+            if (FrameChanged is not null)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!disposed)
+                        FrameChanged?.Invoke(this, EventArgs.Empty);
+                }, DispatcherPriority.Background);
+            }
+        }
+    }
+
+    internal void DetachOpenGlRenderer(LinuxVideoVisual ownerVisual)
+    {
+        IntPtr mpvToDestroy = IntPtr.Zero;
+        lock (renderLock)
+        {
+            if (glVisual == ownerVisual)
+                glVisual = null;
+
+            if (glRenderCtx != IntPtr.Zero)
+            {
+                MpvNative.mpv_render_context_set_update_callback(glRenderCtx, IntPtr.Zero, IntPtr.Zero);
+                MpvNative.mpv_render_context_free(glRenderCtx);
+                glRenderCtx = IntPtr.Zero;
+            }
+            activeGl = null;
+
+            if (pendingMpvDestroyOnGlDeinit && mpv != IntPtr.Zero)
+            {
+                mpvToDestroy = mpv;
+                mpv = IntPtr.Zero;
+                pendingMpvDestroyOnGlDeinit = false;
+            }
+        }
+
+        if (mpvToDestroy != IntPtr.Zero)
+            MpvNative.mpv_terminate_destroy(mpvToDestroy);
+    }
+
+    internal void ActivateSoftwareRenderer()
+    {
+        lock (renderLock)
+        {
+            if (disposed || mpv == IntPtr.Zero || glRenderCtx != IntPtr.Zero || swRenderCtx != IntPtr.Zero)
                 return;
-            }
-            timer.Start();
-            return;
-        }
-        if (!player.IsSeekable) throw new NotSupportedException("The current source cannot be seeked.");
-        pendingSeek = null;
-        Interlocked.Exchange(ref pausedFramesAllowed, 1);
-        player.Time = (long)value.TotalMilliseconds;
-        ended = stopped = false;
-        Interlocked.Exchange(ref playbackEnded, 0);
-        SetPosition(value);
-    }
 
-    private uint ConfigureFrame(ref IntPtr opaque, IntPtr chroma, ref uint frameWidth, ref uint frameHeight, ref uint pitches, ref uint lines)
-    {
-        void* b0 = null;
-        void* b1 = null;
-        void* b2 = null;
-        try
-        {
-            if (frameWidth == 0 || frameHeight == 0 || frameWidth > 8192 || frameHeight > 8192)
-                throw new InvalidOperationException("LibVLC returned unsupported video dimensions.");
+            MpvNative.mpv_set_property_string(mpv, "hwdec", "no");
 
-            uint visW = frameWidth, visH = frameHeight;
-            if (player.Size(0, ref visW, ref visH) && visW > 0 && visH > 0)
+            var apiTypePtr = Marshal.StringToCoTaskMemUTF8("sw");
+            try
             {
-                visW = Math.Min(visW, frameWidth);
-                visH = Math.Min(visH, frameHeight);
-            }
-            else
-            {
-                visW = frameWidth;
-                visH = frameHeight;
-            }
-
-            bool useYuv = preferGpuYuv && visual is not null;
-            int yP, uvP, ySz, uvSz;
-            int allocW, allocH;
-            nuint totalSize;
-
-            if (useYuv)
-            {
-                allocW = checked((int)((frameWidth + 1) & ~1u));
-                allocH = checked((int)((frameHeight + 1) & ~1u));
-                int uvW = allocW / 2;
-                int uvH = allocH / 2;
-                yP = checked((allocW + 31) & ~31);
-                uvP = checked((uvW + 31) & ~31);
-                ySz = checked(yP * allocH);
-                uvSz = checked(uvP * uvH);
-                totalSize = checked((nuint)((long)ySz + 2L * uvSz));
-            }
-            else
-            {
-                allocW = (int)frameWidth;
-                allocH = (int)frameHeight;
-                yP = checked(((int)frameWidth * 4 + 31) & ~31);
-                uvP = 0;
-                ySz = checked(yP * allocH);
-                uvSz = 0;
-                totalSize = checked((nuint)ySz);
-            }
-
-            if (totalSize > 128u * 1024 * 1024)
-                throw new InvalidOperationException("The LibVLC video frame exceeds the 128 MiB limit.");
-
-            b0 = NativeMemory.AlignedAlloc(totalSize, 32);
-            b1 = NativeMemory.AlignedAlloc(totalSize, 32);
-            b2 = NativeMemory.AlignedAlloc(totalSize, 32);
-            if (b0 is null || b1 is null || b2 is null)
-                throw new OutOfMemoryException("Could not allocate LibVLC video frame buffers.");
-
-            lock (displayLock)
-            {
-                lock (swapLock)
+                var parameters = stackalloc MpvNative.MpvRenderParam[2];
+                parameters[0] = new MpvNative.MpvRenderParam
                 {
-                    FreeBuffersLocked();
-                    writeBuffer = b0;
-                    readyBuffer = b1;
-                    readBuffer = b2;
-                    b0 = b1 = b2 = null;
-                    width = allocW;
-                    height = allocH;
-                    visibleWidth = (int)visW;
-                    visibleHeight = (int)visH;
-                    pitch = yP;
-                    uvPitch = uvP;
-                    ySizeBytes = ySz;
-                    uvSizeBytes = uvSz;
-                    bufferIsYuv = useYuv;
-                    hasNewFrame = false;
-                    hasDisplayedFrame = false;
+                    Type = MpvNative.MPV_RENDER_PARAM_API_TYPE,
+                    Data = apiTypePtr,
+                };
+                parameters[1] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_INVALID,
+                    Data = IntPtr.Zero,
+                };
+
+                var err = MpvNative.mpv_render_context_create(out swRenderCtx, mpv, parameters);
+                if (err < 0 || swRenderCtx == IntPtr.Zero)
+                {
+                    swRenderCtx = IntPtr.Zero;
+                    return;
                 }
             }
-
-            if (useYuv)
+            finally
             {
-                Marshal.WriteByte(chroma, 0, (byte)'I');
-                Marshal.WriteByte(chroma, 1, (byte)'4');
-                Marshal.WriteByte(chroma, 2, (byte)'2');
-                Marshal.WriteByte(chroma, 3, (byte)'0');
-                fixed (uint* pPitches = &pitches)
-                fixed (uint* pLines = &lines)
-                {
-                    pPitches[0] = (uint)yP;
-                    pPitches[1] = (uint)uvP;
-                    pPitches[2] = (uint)uvP;
-                    pLines[0] = (uint)allocH;
-                    pLines[1] = (uint)(allocH / 2);
-                    pLines[2] = (uint)(allocH / 2);
-                }
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (!disposed) SetRenderingMode("GPU (Skia OpenGL I420 shader)");
-                });
-            }
-            else
-            {
-                Marshal.WriteByte(chroma, 0, (byte)'R');
-                Marshal.WriteByte(chroma, 1, (byte)'V');
-                Marshal.WriteByte(chroma, 2, (byte)'3');
-                Marshal.WriteByte(chroma, 3, (byte)'2');
-                pitches = (uint)yP;
-                lines = frameHeight;
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (!disposed) SetRenderingMode("CPU (LibVLC triple-buffered callbacks)");
-                });
+                Marshal.FreeCoTaskMem(apiTypePtr);
             }
 
-            return 1;
+            MpvNative.mpv_render_context_set_update_callback(
+                swRenderCtx,
+                Marshal.GetFunctionPointerForDelegate(swUpdateCallback),
+                IntPtr.Zero);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or OverflowException or OutOfMemoryException)
+
+        UpdateRenderingMode();
+        if (pendingPlayAfterRendererInit && !stopRequested && source is not null)
         {
-            if (b0 is not null) NativeMemory.AlignedFree(b0);
-            if (b1 is not null) NativeMemory.AlignedFree(b1);
-            if (b2 is not null) NativeMemory.AlignedFree(b2);
-            Interlocked.Exchange(ref frameError, ex.Message);
-            ScheduleFramePump();
-            return 0;
+            pendingPlayAfterRendererInit = false;
+            StartLoadFile();
         }
     }
 
-    private IntPtr LockFrame(IntPtr opaque, IntPtr planes)
+    private void EnsureRenderContextForPlayback()
     {
-        void* target;
-        bool isYuv;
-        int ySz, uvSz;
-        lock (swapLock)
+        // If no OpenGL visual is attached (e.g., standalone player or headless tests), activate the software renderer immediately.
+        if (visual is null)
         {
-            target = writeBuffer;
-            isYuv = bufferIsYuv;
-            ySz = ySizeBytes;
-            uvSz = uvSizeBytes;
+            ActivateSoftwareRenderer();
         }
-
-        if (isYuv && target is not null)
-        {
-            var basePtr = (byte*)target;
-            var planePtrs = (IntPtr*)planes;
-            planePtrs[0] = (IntPtr)basePtr;
-            planePtrs[1] = (IntPtr)(basePtr + ySz);
-            planePtrs[2] = (IntPtr)(basePtr + ySz + uvSz);
-        }
-        else
-        {
-            Marshal.WriteIntPtr(planes, (IntPtr)target);
-        }
-
-        return (IntPtr)target;
     }
 
-    private void UnlockFrame(IntPtr opaque, IntPtr picture, IntPtr planes)
+    private IntPtr GetGlProcAddress(IntPtr ctx, string name)
+        => activeGl?.GetProcAddress(name) ?? IntPtr.Zero;
+
+    private void OnGlRenderUpdate(IntPtr ctx)
     {
-        // Intentionally lock-free: LibVLC may call lock/unlock across threads.
+        glVisual?.NotifyFrameReady();
     }
 
-    private void DisplayFrame(IntPtr opaque, IntPtr picture)
+    private void OnSwRenderUpdate(IntPtr ctx)
     {
-        // LibVLC's vmem vout periodically re-displays the static paused picture (~13 Hz).
-        // Skip redundant swaps and UI redraws while paused unless a seek/stop requested a refresh.
-        if (suppressPausedRedraws && Interlocked.Exchange(ref pausedFramesAllowed, 0) == 0)
+        if (Interlocked.Exchange(ref swFrameQueued, 1) == 0)
+        {
+            var gen = Volatile.Read(ref playbackGeneration);
+            Dispatcher.UIThread.Post(() => RenderSoftwareFrame(gen), DispatcherPriority.Render);
+        }
+    }
+
+    private void RenderSoftwareFrame(int expectedGeneration)
+    {
+        Interlocked.Exchange(ref swFrameQueued, 0);
+
+        IntPtr ctx;
+        lock (renderLock)
+        {
+            if (disposed || swRenderCtx == IntPtr.Zero)
+                return;
+            ctx = swRenderCtx;
+        }
+
+        var flags = MpvNative.mpv_render_context_update(ctx);
+        if ((flags & MpvNative.MPV_RENDER_UPDATE_FRAME) == 0)
             return;
 
-        bool scheduled;
-        lock (swapLock)
+        if (expectedGeneration != playbackGeneration || source is null || state is VideoPlaybackState.Empty or VideoPlaybackState.Stopped or VideoPlaybackState.Failed)
+            return;
+
+        if (!MpvNative.TryGetInt64(mpv, "video-params/w", out var rawW) ||
+            !MpvNative.TryGetInt64(mpv, "video-params/h", out var rawH) ||
+            rawW <= 0 || rawH <= 0)
         {
-            if (writeBuffer is null || readyBuffer is null) return;
-            var tmp = writeBuffer;
-            writeBuffer = readyBuffer;
-            readyBuffer = tmp;
-            hasNewFrame = true;
-            scheduled = true;
-        }
-        if (scheduled) ScheduleFramePump();
-    }
-
-    private void ReleaseFrame(ref IntPtr opaque)
-    {
-        lock (displayLock)
-        {
-            lock (swapLock)
-            {
-                FreeBuffersLocked();
-                width = height = visibleWidth = visibleHeight = pitch = uvPitch = ySizeBytes = uvSizeBytes = 0;
-                bufferIsYuv = false;
-                hasNewFrame = false;
-                hasDisplayedFrame = false;
-            }
-        }
-    }
-
-    private void FreeBuffersLocked()
-    {
-        if (writeBuffer is not null) { NativeMemory.AlignedFree(writeBuffer); writeBuffer = null; }
-        if (readyBuffer is not null) { NativeMemory.AlignedFree(readyBuffer); readyBuffer = null; }
-        if (readBuffer is not null) { NativeMemory.AlignedFree(readBuffer); readBuffer = null; }
-    }
-
-    private void OnBuffering(object? sender, MediaPlayerBufferingEventArgs e) => Volatile.Write(ref buffering, e.Cache);
-    private void OnEncounteredError(object? sender, EventArgs e)
-    {
-        Interlocked.Exchange(ref playbackError, 1);
-        ScheduleFramePump();
-    }
-    private void OnEndReached(object? sender, EventArgs e)
-    {
-        Interlocked.Exchange(ref playbackEnded, 1);
-        ScheduleFramePump();
-    }
-
-    private void ScheduleFramePump()
-    {
-        if (Interlocked.Exchange(ref framePumpScheduled, 1) == 0)
-            Dispatcher.UIThread.Post(PumpFrame, DispatcherPriority.Render);
-    }
-
-    private void PumpFrame()
-    {
-        Interlocked.Exchange(ref framePumpScheduled, 0);
-        if (disposed || source is null || state == VideoPlaybackState.Failed) return;
-        if (CheckPendingErrorsAndEnd()) return;
-
-        bool isYuv;
-        lock (swapLock) isYuv = bufferIsYuv;
-
-        if (isYuv)
-        {
-            visual?.NotifyFrameAvailable();
-            FrameChanged?.Invoke(this, EventArgs.Empty);
             return;
         }
 
-        try { UpdateBitmap(); }
-        catch (Exception ex) when (ex is OutOfMemoryException or ArgumentException or InvalidOperationException)
+        if (rawW > MaxDimension || rawH > MaxDimension)
         {
-            Fail("Could not display the LibVLC video frame.", ex);
+            Fail("libmpv returned unsupported video dimensions.", null);
+            return;
+        }
+
+        var width = (int)rawW;
+        var height = (int)rawH;
+        var totalBytes = (long)width * height * 4;
+        if (totalBytes <= 0 || totalBytes > MaxFrameBytes)
+        {
+            Fail("The libmpv video frame exceeds the 128 MiB limit.", null);
+            return;
+        }
+
+        if (frame is null || frame.PixelSize.Width != width || frame.PixelSize.Height != height)
+        {
+            var oldFrame = frame;
+            frame = new WriteableBitmap(
+                new PixelSize(width, height),
+                new Vector(96, 96),
+                PixelFormat.Bgra8888,
+                AlphaFormat.Opaque);
+            oldFrame?.Dispose();
+            OnPropertyChanged(nameof(Frame));
+        }
+
+        using (var fb = frame.Lock())
+        {
+            int* size = stackalloc int[2];
+            size[0] = width;
+            size[1] = height;
+            nuint stride = (nuint)fb.RowBytes;
+            var formatPtr = Marshal.StringToCoTaskMemUTF8("bgr0");
+            try
+            {
+                var parameters = stackalloc MpvNative.MpvRenderParam[5];
+                parameters[0] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_SW_SIZE,
+                    Data = (IntPtr)size,
+                };
+                parameters[1] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_SW_FORMAT,
+                    Data = formatPtr,
+                };
+                parameters[2] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_SW_STRIDE,
+                    Data = (IntPtr)(&stride),
+                };
+                parameters[3] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_SW_POINTER,
+                    Data = fb.Address,
+                };
+                parameters[4] = new MpvNative.MpvRenderParam
+                {
+                    Type = MpvNative.MPV_RENDER_PARAM_INVALID,
+                    Data = IntPtr.Zero,
+                };
+
+                var err = MpvNative.mpv_render_context_render(ctx, parameters);
+                if (err < 0)
+                    return;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(formatPtr);
+            }
+        }
+
+        MpvNative.mpv_render_context_report_swap(ctx);
+        FrameChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void OnMpvWakeup(IntPtr ctx)
+    {
+        if (Interlocked.Exchange(ref wakeupQueued, 1) == 0)
+        {
+            Dispatcher.UIThread.Post(DrainMpvEvents, DispatcherPriority.Normal);
         }
     }
 
-    private bool CheckPendingErrorsAndEnd()
+    private void DrainMpvEvents()
     {
-        if (Interlocked.Exchange(ref frameError, null) is { } error)
+        Interlocked.Exchange(ref wakeupQueued, 0);
+        if (disposed || mpv == IntPtr.Zero)
+            return;
+
+        while (!disposed && mpv != IntPtr.Zero)
         {
-            Fail(error, null);
-            return true;
+            var ev = MpvNative.mpv_wait_event(mpv, 0);
+            if (ev == null || ev->EventId == MpvNative.MPV_EVENT_NONE)
+                break;
+
+            switch (ev->EventId)
+            {
+                case MpvNative.MPV_EVENT_START_FILE:
+                    if (ev->Data != IntPtr.Zero)
+                    {
+                        var startData = (MpvNative.MpvEventStartFile*)ev->Data;
+                        activeEntryId = startData->PlaylistEntryId;
+                    }
+                    break;
+
+                case MpvNative.MPV_EVENT_FILE_LOADED:
+                    if (source is not null && !stopRequested)
+                    {
+                        fileLoadedInMpv = true;
+                        RefreshDurationAndPosition();
+                        if (state == VideoPlaybackState.Opening)
+                            SetState(VideoPlaybackState.Playing);
+                        if (!openedForCurrentSource)
+                        {
+                            openedForCurrentSource = true;
+                            Opened?.Invoke(this, EventArgs.Empty);
+                        }
+                    }
+                    break;
+
+                case MpvNative.MPV_EVENT_VIDEO_RECONFIG:
+                    activeHwdec = MpvNative.GetPropertyString(mpv, "hwdec-current");
+                    UpdateRenderingMode();
+                    break;
+
+                case MpvNative.MPV_EVENT_END_FILE:
+                    HandleEndFile(ev->Data);
+                    break;
+
+                case MpvNative.MPV_EVENT_PROPERTY_CHANGE:
+                    HandlePropertyChange(ev->ReplyUserdata, ev->Data);
+                    break;
+            }
         }
-        if (Interlocked.Exchange(ref playbackError, 0) != 0)
+    }
+
+    private void HandleEndFile(IntPtr data)
+    {
+        if (data == IntPtr.Zero)
+            return;
+
+        var endData = (MpvNative.MpvEventEndFile*)data;
+        if (activeEntryId != -1 && endData->PlaylistEntryId != activeEntryId)
+            return;
+
+        if (endData->Reason == MpvNative.MPV_END_FILE_REASON_STOP || stopRequested)
+            return;
+
+        if (endData->Reason == MpvNative.MPV_END_FILE_REASON_ERROR)
         {
-            Fail("LibVLC could not play the video. Check the source, network and installed VLC plugins.", null);
-            return true;
+            fileLoadedInMpv = false;
+            var reasonText = endData->Error < 0 ? MpvNative.GetErrorString(endData->Error) : "unknown error";
+            Fail($"libmpv could not play the video ({reasonText}). Check the source and network connection.", null);
+            return;
         }
-        if (Interlocked.Exchange(ref playbackEnded, 0) != 0)
+
+        if (endData->Reason == MpvNative.MPV_END_FILE_REASON_EOF && source is not null && state != VideoPlaybackState.Ended)
         {
-            pendingSeek = null;
-            suppressPausedRedraws = true;
+            fileLoadedInMpv = false;
+            if (duration is { } d)
+                SetPosition(d);
             SetState(VideoPlaybackState.Ended);
-            UpdateTimerState();
-            if (!ended) { ended = true; Ended?.Invoke(this, EventArgs.Empty); }
-            return true;
+            Ended?.Invoke(this, EventArgs.Empty);
         }
-        return false;
     }
 
-    private void Tick(object? sender, EventArgs e)
+    private void HandlePropertyChange(ulong propertyId, IntPtr data)
     {
-        if (disposed || source is null || state == VideoPlaybackState.Failed)
+        if (data == IntPtr.Zero)
+            return;
+
+        var prop = (MpvNative.MpvEventProperty*)data;
+        switch (propertyId)
         {
-            timer.Stop();
+            case PropDuration when prop->Format == MpvNative.MPV_FORMAT_DOUBLE && prop->Data != IntPtr.Zero:
+            {
+                var seconds = *(double*)prop->Data;
+                if (seconds > 0 && !double.IsNaN(seconds) && !double.IsInfinity(seconds))
+                    SetDuration(TimeSpan.FromSeconds(seconds));
+                break;
+            }
+
+            case PropEofReached when prop->Format == MpvNative.MPV_FORMAT_FLAG && prop->Data != IntPtr.Zero:
+            {
+                var reached = *(int*)prop->Data != 0;
+                if (reached && source is not null && !stopRequested && fileLoadedInMpv && state != VideoPlaybackState.Ended)
+                {
+                    if (duration is { } d)
+                        SetPosition(d);
+                    SetState(VideoPlaybackState.Ended);
+                    Ended?.Invoke(this, EventArgs.Empty);
+                }
+                break;
+            }
+
+            case PropHwdecCurrent when prop->Format == MpvNative.MPV_FORMAT_STRING && prop->Data != IntPtr.Zero:
+            {
+                var strPtr = *(IntPtr*)prop->Data;
+                activeHwdec = strPtr == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(strPtr);
+                UpdateRenderingMode();
+                break;
+            }
+
+            case PropDemuxerCacheTime when prop->Format == MpvNative.MPV_FORMAT_DOUBLE && prop->Data != IntPtr.Zero:
+            {
+                var cacheTime = *(double*)prop->Data;
+                if (duration is { TotalSeconds: > 0 } d && !double.IsNaN(cacheTime) && !double.IsInfinity(cacheTime))
+                    SetBufferingProgress(Math.Clamp(cacheTime / d.TotalSeconds, 0, 1));
+                break;
+            }
+
+            case PropPause when prop->Format == MpvNative.MPV_FORMAT_FLAG && prop->Data != IntPtr.Zero:
+            {
+                var isPaused = *(int*)prop->Data != 0;
+                if (fileLoadedInMpv && !stopRequested && state is VideoPlaybackState.Playing or VideoPlaybackState.Paused)
+                {
+                    SetState(isPaused ? VideoPlaybackState.Paused : VideoPlaybackState.Playing);
+                }
+                break;
+            }
+        }
+    }
+
+    private void OnPositionTimerTick(object? sender, EventArgs e)
+    {
+        if (disposed || mpv == IntPtr.Zero || state != VideoPlaybackState.Playing)
+        {
+            positionTimer.Stop();
             return;
         }
-        if (CheckPendingErrorsAndEnd()) return;
-        SetPosition(TimeSpan.FromMilliseconds(Math.Max(0, player.Time)));
-        SetDuration(player.Length > 0 ? TimeSpan.FromMilliseconds(player.Length) : null);
-        var currentBuffering = BufferingProgress;
-        if (reportedBuffering != currentBuffering)
+
+        RefreshDurationAndPosition();
+    }
+
+    private void RefreshDurationAndPosition()
+    {
+        if (mpv == IntPtr.Zero) return;
+
+        if (MpvNative.TryGetDouble(mpv, "duration", out var durSec) && durSec > 0 && !double.IsNaN(durSec) && !double.IsInfinity(durSec))
+            SetDuration(TimeSpan.FromSeconds(durSec));
+
+        if (MpvNative.TryGetDouble(mpv, "time-pos", out var posSec) && posSec >= 0 && !double.IsNaN(posSec) && !double.IsInfinity(posSec))
+            SetPosition(TimeSpan.FromSeconds(posSec));
+
+        if (duration is { TotalSeconds: > 0 } d)
         {
-            reportedBuffering = currentBuffering;
-            Notify(nameof(BufferingProgress));
+            if (MpvNative.TryGetDouble(mpv, "demuxer-cache-time", out var cacheSec) && cacheSec >= 0 && !double.IsNaN(cacheSec))
+                SetBufferingProgress(Math.Clamp(cacheSec / d.TotalSeconds, 0, 1));
+            else if (source is { IsFile: true })
+                SetBufferingProgress(1.0);
         }
-        switch (player.State)
+    }
+
+    private void SetSource(Uri? value)
+    {
+        playbackGeneration++;
+        stopRequested = true;
+        pendingPlayAfterRendererInit = false;
+        fileLoadedInMpv = false;
+        openedForCurrentSource = false;
+        activeEntryId = -1;
+
+        MpvNative.Command(mpv, "stop");
+        ClearSoftwareFrame();
+        SetDuration(null);
+        SetPosition(TimeSpan.Zero);
+        SetBufferingProgress(0);
+
+        if (value is null)
         {
-            case VLCState.Opening:
-            case VLCState.Buffering:
-                SetState(VideoPlaybackState.Opening);
-                break;
-            case VLCState.Playing:
-            case VLCState.Paused:
-                if (!audioSettingsApplied)
-                {
-                    ApplyAudioSettings();
-                    audioSettingsApplied = true;
-                }
-                if (pendingSeek is { } targetSeek && player.IsSeekable)
-                {
-                    pendingSeek = null;
-                    player.Time = (long)targetSeek.TotalMilliseconds;
-                }
-                if (!opened)
-                {
-                    opened = true;
-                    Notify(nameof(CanPause));
-                    Notify(nameof(CanSeek));
-                    Opened?.Invoke(this, EventArgs.Empty);
-                }
-                var nextState = stopped ? VideoPlaybackState.Stopped
-                    : player.State == VLCState.Playing ? VideoPlaybackState.Playing
-                    : VideoPlaybackState.Paused;
-                suppressPausedRedraws = nextState is VideoPlaybackState.Paused or VideoPlaybackState.Stopped;
-                SetState(nextState);
-                break;
-            case VLCState.Ended:
-                pendingSeek = null;
-                suppressPausedRedraws = true;
-                SetState(VideoPlaybackState.Ended);
-                if (!ended) { ended = true; Ended?.Invoke(this, EventArgs.Empty); }
-                break;
-            case VLCState.Error:
-                Fail("LibVLC could not play the video. Check the source, network and installed VLC plugins.", null);
-                break;
+            if (source != value)
+            {
+                source = null;
+                OnPropertyChanged(nameof(Source));
+            }
+            SetState(VideoPlaybackState.Empty);
+            visual?.RequestRepaint();
+            return;
         }
-        UpdateTimerState();
+
+        if (!value.IsAbsoluteUri)
+        {
+            source = null;
+            OnPropertyChanged(nameof(Source));
+            Fail("Source must be an absolute file, HTTP or HTTPS URI.", new ArgumentException("Source must be an absolute URI.", nameof(value)));
+            return;
+        }
+
+        if (!value.IsFile &&
+            !string.Equals(value.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(value.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            source = null;
+            OnPropertyChanged(nameof(Source));
+            Fail($"Unsupported URI scheme '{value.Scheme}'.", new ArgumentException($"Unsupported URI scheme '{value.Scheme}'.", nameof(value)));
+            return;
+        }
+
+        if (value.IsFile && !File.Exists(value.LocalPath))
+        {
+            source = null;
+            OnPropertyChanged(nameof(Source));
+            Fail($"Video file not found: {value.LocalPath}", new FileNotFoundException("Video file not found.", value.LocalPath));
+            return;
+        }
+
+        source = value;
+        OnPropertyChanged(nameof(Source));
+        SetState(VideoPlaybackState.Stopped);
+        visual?.RequestRepaint();
     }
 
     private void ApplyAudioSettings()
     {
-        player.Volume = (int)Math.Round(volume * 100);
-        player.Mute = muted;
+        if (mpv == IntPtr.Zero) return;
+        MpvNative.SetDouble(mpv, "volume", volume * 100.0);
+        MpvNative.SetFlag(mpv, "mute", isMuted);
     }
 
-    private void UpdateTimerState()
+    private void ApplyStretchSettings()
     {
-        if (disposed || source is null || state is VideoPlaybackState.Empty or VideoPlaybackState.Failed or VideoPlaybackState.Ended or VideoPlaybackState.Stopped)
+        if (mpv == IntPtr.Zero) return;
+        switch (videoStretch)
         {
-            timer.Stop();
-            return;
+            case Stretch.Uniform:
+                MpvNative.mpv_set_property_string(mpv, "keepaspect", "yes");
+                MpvNative.mpv_set_property_string(mpv, "video-unscaled", "no");
+                MpvNative.SetDouble(mpv, "panscan", 0.0);
+                break;
+            case Stretch.UniformToFill:
+                MpvNative.mpv_set_property_string(mpv, "keepaspect", "yes");
+                MpvNative.mpv_set_property_string(mpv, "video-unscaled", "no");
+                MpvNative.SetDouble(mpv, "panscan", 1.0);
+                break;
+            case Stretch.Fill:
+                MpvNative.mpv_set_property_string(mpv, "keepaspect", "no");
+                MpvNative.mpv_set_property_string(mpv, "video-unscaled", "no");
+                MpvNative.SetDouble(mpv, "panscan", 0.0);
+                break;
+            case Stretch.None:
+                MpvNative.mpv_set_property_string(mpv, "keepaspect", "yes");
+                MpvNative.mpv_set_property_string(mpv, "video-unscaled", "yes");
+                MpvNative.SetDouble(mpv, "panscan", 0.0);
+                break;
+        }
+    }
+
+    private void UpdateRenderingMode()
+    {
+        string mode;
+        bool isGl;
+        lock (renderLock)
+        {
+            isGl = glRenderCtx != IntPtr.Zero;
         }
 
-        if (state is VideoPlaybackState.Opening or VideoPlaybackState.Playing || pendingSeek is not null)
-            timer.Start();
+        if (isGl)
+        {
+            var hw = string.IsNullOrWhiteSpace(activeHwdec) || string.Equals(activeHwdec, "no", StringComparison.OrdinalIgnoreCase)
+                ? "software decode"
+                : $"hwdec: {activeHwdec}";
+            mode = $"GPU (libmpv OpenGL, {hw})";
+        }
         else
-            timer.Stop();
-    }
-
-    private void UpdateBitmap()
-    {
-        bool updated = false;
-        lock (displayLock)
         {
-            void* src;
-            int visW, visH, p;
-            lock (swapLock)
-            {
-                if (bufferIsYuv || !hasNewFrame || readyBuffer is null || readBuffer is null || width <= 0 || height <= 0)
-                    return;
-                var tmp = readBuffer;
-                readBuffer = readyBuffer;
-                readyBuffer = tmp;
-                hasNewFrame = false;
-                hasDisplayedFrame = true;
-                src = readBuffer;
-                visW = visibleWidth > 0 ? visibleWidth : width;
-                visH = visibleHeight > 0 ? visibleHeight : height;
-                p = pitch;
-            }
-
-            if (bitmap is null || bitmap.PixelSize.Width != visW || bitmap.PixelSize.Height != visH)
-            {
-                bitmap?.Dispose();
-                bitmap = new WriteableBitmap(new PixelSize(visW, visH), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
-                Notify(nameof(Frame));
-            }
-            using var target = bitmap.Lock();
-            if (p == target.RowBytes)
-            {
-                var totalBytes = (long)p * visH;
-                Buffer.MemoryCopy(src, (void*)target.Address, totalBytes, totalBytes);
-            }
-            else
-            {
-                for (var y = 0; y < visH; y++)
-                    Buffer.MemoryCopy((byte*)src + y * p, (byte*)target.Address + y * target.RowBytes, target.RowBytes, visW * 4);
-            }
-            updated = true;
+            mode = "CPU (libmpv software render)";
         }
-        if (updated) FrameChanged?.Invoke(this, EventArgs.Empty);
+
+        if (renderingMode != mode)
+        {
+            renderingMode = mode;
+            OnPropertyChanged(nameof(RenderingMode));
+        }
     }
 
-    private void ClearBitmap()
+    private void FreeSoftwareRenderContextLocked()
     {
-        if (bitmap is null) return;
-        bitmap.Dispose();
-        bitmap = null;
-        Notify(nameof(Frame));
-        FrameChanged?.Invoke(this, EventArgs.Empty);
+        if (swRenderCtx != IntPtr.Zero)
+        {
+            MpvNative.mpv_render_context_set_update_callback(swRenderCtx, IntPtr.Zero, IntPtr.Zero);
+            MpvNative.mpv_render_context_free(swRenderCtx);
+            swRenderCtx = IntPtr.Zero;
+        }
     }
 
-    private void Verify() { Dispatcher.UIThread.VerifyAccess(); ObjectDisposedException.ThrowIf(disposed, this); }
-    private void VerifySource() { Verify(); if (source is null || state == VideoPlaybackState.Failed) throw new InvalidOperationException("No playable source is loaded."); }
-    private void Notify([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
-    private void SetRenderingMode(string value) { if (renderingMode != value) { renderingMode = value; Notify(nameof(RenderingMode)); } }
-    private void SetState(VideoPlaybackState value) { if (state != value) { state = value; Notify(nameof(State)); } }
-    private void SetPosition(TimeSpan value) { if (position != value) { position = value; Notify(nameof(Position)); } }
-    private void SetDuration(TimeSpan? value) { if (duration != value) { duration = value; Notify(nameof(Duration)); } }
-    private void Fail(string message, Exception? ex)
+    private void ClearSoftwareFrame()
     {
-        pendingSeek = null;
-        suppressPausedRedraws = true;
-        player.Stop();
+        if (frame is not null)
+        {
+            var old = frame;
+            frame = null;
+            OnPropertyChanged(nameof(Frame));
+            FrameChanged?.Invoke(this, EventArgs.Empty);
+            old.Dispose();
+        }
+    }
+
+    private void Fail(string message, Exception? exception)
+    {
+        playbackGeneration++;
+        fileLoadedInMpv = false;
         SetState(VideoPlaybackState.Failed);
-        UpdateTimerState();
-        Error?.Invoke(this, new VideoErrorEventArgs(message, ex));
+        Error?.Invoke(this, new VideoErrorEventArgs(message, exception));
     }
+
+    private void SetState(VideoPlaybackState value)
+    {
+        if (state == value) return;
+        state = value;
+        if (state == VideoPlaybackState.Playing)
+            positionTimer.Start();
+        else
+            positionTimer.Stop();
+        OnPropertyChanged(nameof(State));
+    }
+
+    private void SetPosition(TimeSpan value)
+    {
+        if (position == value) return;
+        position = value;
+        OnPropertyChanged(nameof(Position));
+    }
+
+    private void SetDuration(TimeSpan? value)
+    {
+        if (duration == value) return;
+        duration = value;
+        OnPropertyChanged(nameof(Duration));
+    }
+
+    private void SetBufferingProgress(double value)
+    {
+        if (Math.Abs(bufferingProgress - value) < 0.001) return;
+        bufferingProgress = value;
+        OnPropertyChanged(nameof(BufferingProgress));
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (disposed)
+            throw new ObjectDisposedException(nameof(LinuxVideoPlayer));
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
+        => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 
     public void Dispose()
     {
-        Dispatcher.UIThread.VerifyAccess();
         if (disposed) return;
         disposed = true;
-        timer.Stop();
-        timer.Tick -= Tick;
-        visual?.ReleaseResources();
-        visual = null;
-        player.Stop();
-        player.Buffering -= OnBuffering;
-        player.EncounteredError -= OnEncounteredError;
-        player.EndReached -= OnEndReached;
-        player.Dispose();
-        libVlc.Dispose();
-        ClearBitmap();
-        lock (displayLock)
+        playbackGeneration++;
+        positionTimer.Stop();
+        positionTimer.Tick -= OnPositionTimerTick;
+
+        IntPtr mpvToDestroy = IntPtr.Zero;
+        lock (renderLock)
         {
-            lock (swapLock)
+            if (mpv != IntPtr.Zero)
             {
-                FreeBuffersLocked();
+                MpvNative.mpv_set_wakeup_callback(mpv, IntPtr.Zero, IntPtr.Zero);
+                MpvNative.Command(mpv, "stop");
+            }
+
+            FreeSoftwareRenderContextLocked();
+
+            if (glRenderCtx != IntPtr.Zero)
+            {
+                // OpenGL render contexts must be freed on the GL thread during OnOpenGlDeinit.
+                MpvNative.mpv_render_context_set_update_callback(glRenderCtx, IntPtr.Zero, IntPtr.Zero);
+                pendingMpvDestroyOnGlDeinit = true;
+            }
+            else if (mpv != IntPtr.Zero)
+            {
+                mpvToDestroy = mpv;
+                mpv = IntPtr.Zero;
             }
         }
+
+        if (mpvToDestroy != IntPtr.Zero)
+            MpvNative.mpv_terminate_destroy(mpvToDestroy);
+
+        if (frame is not null)
+        {
+            frame.Dispose();
+            frame = null;
+        }
+        visual = null;
     }
 }

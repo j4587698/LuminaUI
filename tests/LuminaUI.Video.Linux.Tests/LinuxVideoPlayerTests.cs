@@ -26,18 +26,18 @@ public sealed class TestApp : Application
 public class LinuxVideoPlayerTests
 {
     [AvaloniaFact]
-    public void MissingLibVlcReportsInstallationInstructions()
+    public void MissingLibMpvReportsInstallationInstructions()
     {
-        Assert.SkipUnless(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("LUMINA_TEST_MISSING_VLC") == "1", "Requires Linux with LibVLC unavailable.");
+        Assert.SkipUnless(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("LUMINA_TEST_MISSING_MPV") == "1", "Requires Linux with libmpv unavailable.");
         var error = Assert.Throws<InvalidOperationException>(() => new LinuxVideoPlayer());
-        Assert.Contains("Install VLC", error.Message);
+        Assert.Contains("Install libmpv", error.Message);
         Assert.IsType<DllNotFoundException>(error.InnerException);
     }
 
     [AvaloniaFact]
     public void MissingFileAndUnsupportedSourceReportErrors()
     {
-        RequireLibVlc();
+        RequireLibMpv();
         using var player = new LinuxVideoPlayer();
         VideoErrorEventArgs? error = null;
         player.Error += (_, e) => error = e;
@@ -54,7 +54,7 @@ public class LinuxVideoPlayerTests
     [AvaloniaFact]
     public async Task PlayingSeekingSwitchingAndDisposal()
     {
-        RequireLibVlc();
+        RequireLibMpv();
         var path = Environment.GetEnvironmentVariable("LUMINA_TEST_VIDEO")
             ?? throw new InvalidOperationException("Set LUMINA_TEST_VIDEO to a short local video file.");
         var player = new LinuxVideoPlayer();
@@ -133,7 +133,7 @@ public class LinuxVideoPlayerTests
     [AvaloniaFact]
     public async Task SwitchingWhileFramesAreArrivingDoesNotPublishOldFrames()
     {
-        RequireLibVlc();
+        RequireLibMpv();
         var path = Environment.GetEnvironmentVariable("LUMINA_TEST_VIDEO")
             ?? throw new InvalidOperationException("Set LUMINA_TEST_VIDEO to a short local video file.");
         using var player = new LinuxVideoPlayer();
@@ -154,7 +154,7 @@ public class LinuxVideoPlayerTests
     [AvaloniaFact]
     public async Task UnreachableAddressReportsPlaybackError()
     {
-        RequireLibVlc();
+        RequireLibMpv();
         using var player = new LinuxVideoPlayer();
         VideoErrorEventArgs? error = null;
         player.Error += (_, e) => error = e;
@@ -167,7 +167,7 @@ public class LinuxVideoPlayerTests
     [AvaloniaFact]
     public async Task HttpVideoProducesAFrame()
     {
-        RequireLibVlc();
+        RequireLibMpv();
         var address = Environment.GetEnvironmentVariable("LUMINA_TEST_HTTP_VIDEO");
         Assert.SkipUnless(address is not null, "Set LUMINA_TEST_HTTP_VIDEO to a local HTTP video URL.");
         using var player = new LinuxVideoPlayer();
@@ -178,8 +178,8 @@ public class LinuxVideoPlayerTests
         await WaitFor(() => player.Frame is not null, error: () => error);
     }
 
-    private static void RequireLibVlc() =>
-        Assert.SkipUnless(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("LUMINA_TEST_MISSING_VLC") != "1", "Requires Linux with LibVLC installed.");
+    private static void RequireLibMpv() =>
+        Assert.SkipUnless(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("LUMINA_TEST_MISSING_MPV") != "1", "Requires Linux with libmpv installed.");
 
     private static async Task WaitFor(Func<bool> condition, Func<VideoErrorEventArgs?> error, int timeout = 12)
     {
@@ -189,6 +189,6 @@ public class LinuxVideoPlayerTests
             if (error() is { } e) throw new InvalidOperationException(e.Message, e.Exception);
             await Task.Delay(50);
         }
-        Assert.True(condition(), "Timed out waiting for LibVLC playback.");
+        Assert.True(condition(), "Timed out waiting for libmpv playback.");
     }
 }
