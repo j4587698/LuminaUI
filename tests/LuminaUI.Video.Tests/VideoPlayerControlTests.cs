@@ -2,21 +2,24 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Headless;
+using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Interactivity;
-using Avalonia.Headless.XUnit;
 using Avalonia.LogicalTree;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
-using LuminaUI.Video;
 using LuminaUI.Controls;
-using LuminaUI.Enums;
 using LuminaUI.Demo;
 using LuminaUI.Demo.Views;
+using LuminaUI.Enums;
+using LuminaUI.Localization;
 using LuminaUI.Theming;
+using LuminaUI.Video;
 using Xunit;
 
 namespace LuminaUI.Video.Tests;
@@ -30,9 +33,9 @@ public class VideoPlayerControlTests
         var control = new VideoPlayerControl { Player = player };
         var window = new Window { Content = control };
         window.Show();
-        var play = Find<Button>(control, "PlayPause");
-        var seek = Find<LuminaPlaybackSlider>(control, "Seek");
-        var mute = Find<Button>(control, "Mute");
+        var play = Find<Button>(control, "PART_PlayPauseButton");
+        var seek = Find<LuminaPlaybackSlider>(control, "PART_SeekSlider");
+        var mute = Find<Button>(control, "PART_MuteButton");
 
         player.Position = TimeSpan.FromSeconds(30);
         player.Notify(nameof(IVideoPlayer.Position));
@@ -47,7 +50,7 @@ public class VideoPlayerControlTests
         Assert.Equal(VideoPlaybackState.Paused, player.State);
         mute.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Assert.True(player.IsMuted);
-        Find<Button>(control, "Stop").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Find<Button>(control, "PART_StopButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Assert.Equal(VideoPlaybackState.Stopped, player.State);
         window.Close();
     }
@@ -55,43 +58,61 @@ public class VideoPlayerControlTests
     [AvaloniaFact]
     public void ActionFailureIsReportedAndPersistsAcrossPositionUpdates()
     {
+        var previousCulture = LuminaLocalization.CurrentCulture;
+        LuminaLocalization.SetCulture("en-US");
         var player = new FakePlayer { State = VideoPlaybackState.Playing, PauseError = true };
         var control = new VideoPlayerControl { Player = player };
         var window = new Window { Content = control };
-        window.Show();
-        VideoErrorEventArgs? error = null;
-        control.Error += (_, e) => error = e;
+        try
+        {
+            window.Show();
+            VideoErrorEventArgs? error = null;
+            control.Error += (_, e) => error = e;
 
-        Find<Button>(control, "PlayPause").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.IsType<NotSupportedException>(error?.Exception);
-        player.Notify(nameof(IVideoPlayer.Position));
-        Assert.Contains(control.GetLogicalDescendants().OfType<TextBlock>(), x => x.Text == "Error: Cannot pause");
-        window.Close();
+            Find<Button>(control, "PART_PlayPauseButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.IsType<NotSupportedException>(error?.Exception);
+            player.Notify(nameof(IVideoPlayer.Position));
+            Assert.Equal("Error: Cannot pause", Find<TextBlock>(control, "PART_StatusText").Text);
+        }
+        finally
+        {
+            window.Close();
+            LuminaLocalization.SetCulture(previousCulture);
+        }
     }
 
     [AvaloniaFact]
     public void FullScreenRequestIsHandledByHostAndPlayerOwnershipIsPreserved()
     {
+        var previousCulture = LuminaLocalization.CurrentCulture;
+        LuminaLocalization.SetCulture("en-US");
         var first = new FakePlayer();
         var second = new FakePlayer();
         var control = new VideoPlayerControl { Player = first };
         var window = new Window { Content = control };
-        window.Show();
-        var button = Find<Button>(control, "FullScreen");
-        Assert.False(button.IsEnabled);
-        control.FullScreenRequested += (_, _) => control.IsFullScreen = !control.IsFullScreen;
-        Assert.True(button.IsEnabled);
-        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.True(control.IsFullScreen);
-        Assert.Equal("Exit full screen", ToolTip.GetTip(button));
-        Assert.IsType<PathIcon>(button.Content);
-        Assert.False(first.Disposed);
-        control.Player = second;
-        Assert.True(first.Disposed);
-        window.Content = null;
-        Assert.True(second.Disposed);
-        Assert.Null(control.Player);
-        window.Close();
+        try
+        {
+            window.Show();
+            var button = Find<Button>(control, "PART_FullScreenButton");
+            Assert.False(button.IsEnabled);
+            control.FullScreenRequested += (_, _) => control.IsFullScreen = !control.IsFullScreen;
+            Assert.True(button.IsEnabled);
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(control.IsFullScreen);
+            Assert.Equal("Exit full screen", ToolTip.GetTip(button));
+            Assert.IsType<PathIcon>(button.Content);
+            Assert.False(first.Disposed);
+            control.Player = second;
+            Assert.True(first.Disposed);
+            window.Content = null;
+            Assert.True(second.Disposed);
+            Assert.Null(control.Player);
+        }
+        finally
+        {
+            window.Close();
+            LuminaLocalization.SetCulture(previousCulture);
+        }
     }
 
     [AvaloniaFact]
@@ -123,8 +144,8 @@ public class VideoPlayerControlTests
         var window = new Window { Width = 700, Height = 400, Content = control };
         window.Show();
         Dispatcher.UIThread.RunJobs();
-        var toolbar = Find<Border>(control, "PlaybackToolbar");
-        var mute = Find<Button>(control, "Mute");
+        var toolbar = Find<Border>(control, "PART_Toolbar");
+        var mute = Find<Button>(control, "PART_MuteButton");
         var point = mute.TranslatePoint(new Point(12, 12), window)!.Value;
         window.MouseMove(point, RawInputModifiers.None);
         window.MouseDown(point, MouseButton.Left);
@@ -133,8 +154,10 @@ public class VideoPlayerControlTests
         await Task.Delay(TimeSpan.FromMilliseconds(3400));
         Dispatcher.UIThread.RunJobs();
         Assert.False(toolbar.IsVisible);
+        Assert.Contains(":controls-hidden", control.Classes);
         window.MouseMove(new Point(100, 100), RawInputModifiers.None);
         Assert.True(toolbar.IsVisible);
+        Assert.DoesNotContain(":controls-hidden", control.Classes);
         window.Close();
     }
 
@@ -146,7 +169,7 @@ public class VideoPlayerControlTests
         var window = new Window { Width = 700, Height = 400, Content = control };
         window.Show();
         Dispatcher.UIThread.RunJobs();
-        var seek = Find<LuminaPlaybackSlider>(control, "Seek");
+        var seek = Find<LuminaPlaybackSlider>(control, "PART_SeekSlider");
         var start = seek.TranslatePoint(new Point(seek.Bounds.Width * 0.2, 10), window)!.Value;
         var end = seek.TranslatePoint(new Point(seek.Bounds.Width * 0.75, 10), window)!.Value;
         window.MouseMove(start, RawInputModifiers.None);
@@ -167,12 +190,12 @@ public class VideoPlayerControlTests
         var window = new Window { Width = 360, Height = 300, Content = control };
         window.Show();
         Dispatcher.UIThread.RunJobs();
-        Assert.False(Find<LuminaPlaybackSlider>(control, "Volume").IsVisible);
-        Assert.True(Find<Button>(control, "Mute").IsVisible);
-        Assert.True(Find<Button>(control, "PlayPause").IsVisible);
+        Assert.False(Find<LuminaPlaybackSlider>(control, "PART_VolumeSlider").IsVisible);
+        Assert.True(Find<Button>(control, "PART_MuteButton").IsVisible);
+        Assert.True(Find<Button>(control, "PART_PlayPauseButton").IsVisible);
         window.Width = 700;
         Dispatcher.UIThread.RunJobs();
-        Assert.True(Find<LuminaPlaybackSlider>(control, "Volume").IsVisible);
+        Assert.True(Find<LuminaPlaybackSlider>(control, "PART_VolumeSlider").IsVisible);
         window.Close();
     }
 
@@ -192,7 +215,7 @@ public class VideoPlayerControlTests
         {
             Dispatcher.UIThread.RunJobs();
             using var blurred = window.CaptureRenderedFrame() ?? throw new InvalidOperationException("No rendered frame.");
-            var blur = Find<LuminaBackdropBlur>(control, "PlaybackBackdrop");
+            var blur = Find<LuminaBackdropBlur>(control, "PART_BackdropBlur");
             blur.Mode = LuminaBackdropBlurMode.Off;
             Dispatcher.UIThread.RunJobs();
             using var unblurred = window.CaptureRenderedFrame() ?? throw new InvalidOperationException("No rendered frame.");
@@ -284,7 +307,7 @@ public class VideoPlayerControlTests
             var page = Assert.IsType<VideoShowcasePage>(shell.ActivePage);
             Assert.True(shell.EffectiveIsShellHeaderVisible);
             var control = Find<VideoPlayerControl>(page, "PlayerControl");
-            var button = Find<Button>(control, "FullScreen");
+            var button = Find<Button>(control, "PART_FullScreenButton");
             button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.False(shell.EffectiveIsShellChromeVisible);
             button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -312,14 +335,17 @@ public class VideoPlayerControlTests
         DemoPlatformServices.CreateVideoPlayer = () => { var player = new FakePlayer(); players.Add(player); return player; };
         DemoPlatformServices.GetVideoRenderingMode = null;
         var window = new Window();
+        var theme = new LuminaTheme();
+        Application.Current!.Styles.Add(theme);
         try
         {
             var page = new VideoShowcasePage();
             window.Content = page;
             window.Show();
+            Dispatcher.UIThread.RunJobs();
             var control = Find<VideoPlayerControl>(page, "PlayerControl");
             Assert.Same(players[0], control.Player);
-            Find<Button>(control, "FullScreen").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Find<Button>(control, "PART_FullScreenButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.True(control.IsFullScreen);
             Assert.False(page.ShowShellChrome);
             Assert.Equal(WindowState.FullScreen, window.WindowState);
@@ -329,6 +355,7 @@ public class VideoPlayerControlTests
             Assert.True(page.ShowShellChrome);
             Assert.Equal(WindowState.Normal, window.WindowState);
             window.Content = page;
+            Dispatcher.UIThread.RunJobs();
             Assert.Equal(2, players.Count);
             Assert.Same(players[1], control.Player);
             Assert.False(players[1].Disposed);
@@ -338,13 +365,182 @@ public class VideoPlayerControlTests
         finally
         {
             window.Close();
+            Application.Current!.Styles.Remove(theme);
             DemoPlatformServices.CreateVideoPlayer = previousFactory;
             DemoPlatformServices.GetVideoRenderingMode = previousMode;
         }
     }
 
+    [AvaloniaFact]
+    public void SeekSliderStepScalesWithDurationAndShowsBufferingProgress()
+    {
+        var player = new FakePlayer
+        {
+            State = VideoPlaybackState.Playing,
+            Duration = TimeSpan.FromHours(2),
+            BufferingProgress = 0.65
+        };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Content = control };
+        window.Show();
+        var seek = Find<LuminaPlaybackSlider>(control, "PART_SeekSlider");
+        Assert.InRange(seek.Step, 0.0005, 0.001);
+        Assert.Equal(0.65, seek.BufferedValue, 3);
+        window.Close();
+    }
+
+    [AvaloniaFact]
+    public void NonSeekablePlayerDisablesSeekSlider()
+    {
+        var player = new FakePlayer
+        {
+            State = VideoPlaybackState.Playing,
+            Duration = TimeSpan.FromMinutes(5),
+            CanSeek = false
+        };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Content = control };
+        window.Show();
+        Assert.False(Find<LuminaPlaybackSlider>(control, "PART_SeekSlider").IsEnabled);
+        window.Close();
+    }
+
+    [AvaloniaFact]
+    public void KeyboardShortcutsOperatePlaybackVolumeAndFullScreen()
+    {
+        var player = new FakePlayer
+        {
+            State = VideoPlaybackState.Paused,
+            Duration = TimeSpan.FromMinutes(2),
+            Position = TimeSpan.FromSeconds(20),
+            Volume = 0.5
+        };
+        var control = new VideoPlayerControl { Player = player };
+        var fullScreenCount = 0;
+        control.FullScreenRequested += (_, _) => fullScreenCount++;
+        var window = new Window { Width = 700, Height = 400, Content = control };
+        window.Show();
+        control.Focus();
+
+        control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space });
+        Assert.Equal(VideoPlaybackState.Playing, player.State);
+
+        control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Right });
+        Assert.Equal(TimeSpan.FromSeconds(25), player.Position);
+
+        control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Left });
+        Assert.Equal(TimeSpan.FromSeconds(20), player.Position);
+
+        control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Up });
+        Assert.Equal(0.55, player.Volume, 3);
+
+        control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Down });
+        Assert.Equal(0.50, player.Volume, 3);
+
+        control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.M });
+        Assert.True(player.IsMuted);
+
+        control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.F });
+        Assert.Equal(1, fullScreenCount);
+
+        window.Close();
+    }
+
+    [AvaloniaFact]
+    public void AutoDisposeDisabledAndVisualPropertiesForwardToInnerControls()
+    {
+        var player = new FakePlayer { State = VideoPlaybackState.Paused, Duration = TimeSpan.FromMinutes(1) };
+        var control = new VideoPlayerControl
+        {
+            AutoDisposePlayer = false,
+            Stretch = Avalonia.Media.Stretch.UniformToFill,
+            BackdropBlurMode = LuminaBackdropBlurMode.Off,
+            Player = player
+        };
+        var window = new Window { Content = control };
+        window.Show();
+
+        var view = Find<VideoView>(control, "PART_VideoView");
+        var blur = Find<LuminaBackdropBlur>(control, "PART_BackdropBlur");
+        Assert.Equal(Avalonia.Media.Stretch.UniformToFill, view.Stretch);
+        Assert.Equal(LuminaBackdropBlurMode.Off, blur.Mode);
+
+        window.Content = null;
+        Assert.False(player.Disposed);
+        Assert.Same(player, control.Player);
+
+        window.Content = control;
+        player.Position = TimeSpan.FromSeconds(30);
+        player.Notify(nameof(IVideoPlayer.Position));
+        Assert.Equal(0.5, Find<LuminaPlaybackSlider>(control, "PART_SeekSlider").Value, 3);
+
+        window.Close();
+        Assert.False(player.Disposed);
+        player.Dispose();
+    }
+
+    [AvaloniaFact]
+    public void LiveLocalizationUpdatesTooltipsAndStatusText()
+    {
+        var previousCulture = LuminaLocalization.CurrentCulture;
+        var player = new FakePlayer { State = VideoPlaybackState.Paused };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Content = control };
+        try
+        {
+            LuminaLocalization.SetCulture("en-US");
+            window.Show();
+            var play = Find<Button>(control, "PART_PlayPauseButton");
+            Assert.Equal("Play", ToolTip.GetTip(play));
+
+            LuminaLocalization.SetCulture("zh-CN");
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal("播放", ToolTip.GetTip(play));
+            Assert.Equal("静音", ToolTip.GetTip(Find<Button>(control, "PART_MuteButton")));
+        }
+        finally
+        {
+            window.Close();
+            LuminaLocalization.SetCulture(previousCulture);
+        }
+    }
+
+    [AvaloniaFact]
+    public void CustomControlThemeOverridesDefaultTemplateAndPreservesPlayer()
+    {
+        var player = new FakePlayer { State = VideoPlaybackState.Paused };
+        var customTheme = new ControlTheme(typeof(VideoPlayerControl));
+        customTheme.Setters.Add(new Setter(
+            Avalonia.Controls.Primitives.TemplatedControl.TemplateProperty,
+            new FuncControlTemplate<VideoPlayerControl>((_, scope) =>
+            {
+                var play = new Button { Name = "PART_PlayPauseButton" };
+                scope.Register("PART_PlayPauseButton", play);
+                var view = new VideoView { Name = "PART_VideoView" };
+                scope.Register("PART_VideoView", view);
+                var grid = new Grid();
+                grid.Children.Add(view);
+                grid.Children.Add(play);
+                return grid;
+            })));
+
+        var control = new VideoPlayerControl { Theme = customTheme, Player = player };
+        var window = new Window { Content = control };
+        window.Show();
+
+        var customPlay = Find<Button>(control, "PART_PlayPauseButton");
+        customPlay.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(VideoPlaybackState.Playing, player.State);
+        Assert.Contains(":playing", control.Classes);
+        Assert.False(player.Disposed);
+
+        window.Close();
+        Assert.True(player.Disposed);
+    }
+
     private static T Find<T>(Control parent, string name) where T : Control =>
-        parent.GetLogicalDescendants().OfType<T>().Single(x => x.Name == name);
+        parent.GetVisualDescendants().OfType<T>().FirstOrDefault(x => x.Name == name)
+        ?? parent.GetLogicalDescendants().OfType<T>().Single(x => x.Name == name);
 
     private sealed class FakePlayer : IVideoPlayer
     {
@@ -355,7 +551,8 @@ public class VideoPlayerControlTests
         public VideoPlaybackState State { get; set; }
         public TimeSpan Position { get; set; }
         public TimeSpan? Duration { get; init; }
-        public double BufferingProgress => 0;
+        public double BufferingProgress { get; set; }
+        public bool CanSeek { get; init; } = true;
         public double Volume { get; set; } = 1;
         public bool IsMuted { get; set; }
         public Bitmap? Frame { get; init; }

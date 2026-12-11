@@ -16,6 +16,9 @@ public interface IVideoPlayer : INotifyPropertyChanged, IDisposable
     double Volume { get; set; }
     bool IsMuted { get; set; }
     Bitmap? Frame { get; }
+    string? RenderingMode => null;
+    bool CanPause => true;
+    bool CanSeek => true;
     event EventHandler? FrameChanged;
     event EventHandler? Opened;
     event EventHandler? Ended;

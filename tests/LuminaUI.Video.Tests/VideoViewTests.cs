@@ -48,6 +48,33 @@ public class VideoViewTests
         window.Close();
     }
 
+    [AvaloniaFact]
+    public void AutoDisposeDisabledKeepsPlayerAliveAcrossDetachAndReattach()
+    {
+        var player = new FakeVisualPlayer();
+        var view = new VideoView { AutoDisposePlayer = false, Player = player };
+        var window = new Window { Content = view };
+        window.Show();
+        Assert.Same(player.Visual, view.Child);
+        Assert.Equal(1, player.CreateCount);
+        Assert.Equal(0, player.DetachCount);
+
+        window.Content = null;
+        Assert.False(player.Disposed);
+        Assert.Same(player, view.Player);
+        Assert.Null(view.Child);
+        Assert.Equal(1, player.DetachCount);
+
+        window.Content = view;
+        Assert.False(player.Disposed);
+        Assert.Same(player.Visual, view.Child);
+        Assert.Equal(2, player.CreateCount);
+
+        window.Close();
+        Assert.False(player.Disposed);
+        player.Dispose();
+    }
+
     private class FakePlayer : IVideoPlayer
     {
         public bool Disposed { get; private set; }
@@ -75,7 +102,10 @@ public class VideoViewTests
     {
         public Control Visual { get; } = new Border();
         public Stretch Stretch { get; private set; }
-        public Control CreateVideoVisual() => Visual;
+        public int CreateCount { get; private set; }
+        public int DetachCount { get; private set; }
+        public Control CreateVideoVisual() { CreateCount++; return Visual; }
         public void SetVideoStretch(Stretch stretch) => Stretch = stretch;
+        public void DetachVideoVisual() => DetachCount++;
     }
 }

@@ -1,0 +1,162 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:lumina="clr-namespace:LuminaUI.Controls;assembly=LuminaUI"
+                    xmlns:video="clr-namespace:LuminaUI.Video;assembly=LuminaUI.Video">
+
+    <!-- Video player design tokens. Override any key in Application/Window resources to restyle. -->
+    <SolidColorBrush x:Key="LuminaVideoBackgroundBrush" Color="#FF000000" />
+    <SolidColorBrush x:Key="LuminaVideoToolbarBackgroundBrush" Color="#9B14151C" />
+    <SolidColorBrush x:Key="LuminaVideoToolbarBorderBrush" Color="#28FFFFFF" />
+    <Thickness x:Key="LuminaVideoToolbarBorderThickness">1</Thickness>
+    <CornerRadius x:Key="LuminaVideoToolbarCornerRadius">14</CornerRadius>
+    <Thickness x:Key="LuminaVideoToolbarMargin">16</Thickness>
+    <Thickness x:Key="LuminaVideoToolbarPadding">16,8,16,8</Thickness>
+    <x:Double x:Key="LuminaVideoToolbarMaxWidth">1000</x:Double>
+    <x:Double x:Key="LuminaVideoBackdropBlurRadius">16</x:Double>
+
+    <SolidColorBrush x:Key="LuminaVideoForegroundBrush" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="LuminaVideoSecondaryForegroundBrush" Color="#FFAAAEB8" />
+    <SolidColorBrush x:Key="LuminaVideoSeparatorForegroundBrush" Color="#FF7F828C" />
+    <SolidColorBrush x:Key="LuminaVideoButtonHoverBackgroundBrush" Color="#26FFFFFF" />
+    <SolidColorBrush x:Key="LuminaVideoButtonPressedBackgroundBrush" Color="#3DFFFFFF" />
+
+    <SolidColorBrush x:Key="LuminaVideoSliderTrackBrush" Color="#55FFFFFF" />
+    <SolidColorBrush x:Key="LuminaVideoSliderBufferedBrush" Color="#87FFFFFF" />
+    <SolidColorBrush x:Key="LuminaVideoSliderProgressBrush" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="LuminaVideoSliderThumbBrush" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="LuminaVideoSliderThumbBorderBrush" Color="#FFFFFFFF" />
+
+    <ControlTheme x:Key="{x:Type video:VideoPlayerControl}" TargetType="video:VideoPlayerControl">
+        <Setter Property="Focusable" Value="True" />
+        <Setter Property="Background" Value="{DynamicResource LuminaVideoBackgroundBrush}" />
+        <Setter Property="Foreground" Value="{DynamicResource LuminaVideoForegroundBrush}" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Grid Name="PART_Surface"
+                      Background="{TemplateBinding Background}"
+                      ClipToBounds="True">
+                    <video:VideoView Name="PART_VideoView"
+                                     Stretch="{TemplateBinding Stretch}" />
+
+                    <Border Name="PART_Toolbar"
+                            Background="Transparent"
+                            Margin="{DynamicResource LuminaVideoToolbarMargin}"
+                            MaxWidth="{DynamicResource LuminaVideoToolbarMaxWidth}"
+                            VerticalAlignment="Bottom">
+                        <Grid>
+                            <lumina:LuminaBackdropBlur Name="PART_BackdropBlur"
+                                                       Mode="{TemplateBinding BackdropBlurMode}"
+                                                       BlurRadius="{DynamicResource LuminaVideoBackdropBlurRadius}"
+                                                       CornerRadius="{DynamicResource LuminaVideoToolbarCornerRadius}" />
+                            <Border Background="{DynamicResource LuminaVideoToolbarBackgroundBrush}"
+                                    BorderBrush="{DynamicResource LuminaVideoToolbarBorderBrush}"
+                                    BorderThickness="{DynamicResource LuminaVideoToolbarBorderThickness}"
+                                    CornerRadius="{DynamicResource LuminaVideoToolbarCornerRadius}"
+                                    IsHitTestVisible="False" />
+                            <Border Padding="{DynamicResource LuminaVideoToolbarPadding}">
+                                <StackPanel Spacing="0">
+                                    <TextBlock Name="PART_StatusText"
+                                               TextWrapping="Wrap"
+                                               Foreground="{TemplateBinding Foreground}"
+                                               IsVisible="False" />
+
+                                    <lumina:LuminaPlaybackSlider Name="PART_SeekSlider"
+                                                                 Minimum="0"
+                                                                 Maximum="1"
+                                                                 Step="0.01"
+                                                                 Height="20"
+                                                                 TrackHeight="3"
+                                                                 ThumbSize="9"
+                                                                 TrackBrush="{DynamicResource LuminaVideoSliderTrackBrush}"
+                                                                 BufferedBrush="{DynamicResource LuminaVideoSliderBufferedBrush}"
+                                                                 ProgressBrush="{DynamicResource LuminaVideoSliderProgressBrush}"
+                                                                 ThumbBrush="{DynamicResource LuminaVideoSliderThumbBrush}"
+                                                                 ThumbBorderBrush="{DynamicResource LuminaVideoSliderThumbBorderBrush}"
+                                                                 VerticalAlignment="Center"
+                                                                 Cursor="Hand" />
+
+                                    <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto,Auto">
+                                        <Button Name="PART_PlayPauseButton"
+                                                Classes="video-action"
+                                                Grid.Column="0" />
+                                        <Button Name="PART_StopButton"
+                                                Classes="video-action"
+                                                Grid.Column="1" />
+
+                                        <StackPanel Grid.Column="2"
+                                                    Orientation="Horizontal"
+                                                    Spacing="5"
+                                                    VerticalAlignment="Center"
+                                                    Margin="10,0,0,0">
+                                            <TextBlock Name="PART_PositionText"
+                                                       VerticalAlignment="Center"
+                                                       Foreground="{TemplateBinding Foreground}"
+                                                       FontSize="12"
+                                                       Text="00:00" />
+                                            <TextBlock Text="/"
+                                                       FontSize="12"
+                                                       Foreground="{DynamicResource LuminaVideoSeparatorForegroundBrush}"
+                                                       VerticalAlignment="Center" />
+                                            <TextBlock Name="PART_DurationText"
+                                                       VerticalAlignment="Center"
+                                                       Foreground="{DynamicResource LuminaVideoSecondaryForegroundBrush}"
+                                                       FontSize="12"
+                                                       Text="--:--" />
+                                        </StackPanel>
+
+                                        <Button Name="PART_MuteButton"
+                                                Classes="video-action"
+                                                Grid.Column="4" />
+
+                                        <lumina:LuminaPlaybackSlider Name="PART_VolumeSlider"
+                                                                     Grid.Column="5"
+                                                                     Minimum="0"
+                                                                     Maximum="1"
+                                                                     Step="0.01"
+                                                                     Width="76"
+                                                                     Height="20"
+                                                                     TrackHeight="3"
+                                                                     ThumbSize="9"
+                                                                     TrackBrush="{DynamicResource LuminaVideoSliderTrackBrush}"
+                                                                     BufferedBrush="Transparent"
+                                                                     ProgressBrush="{DynamicResource LuminaVideoSliderProgressBrush}"
+                                                                     ThumbBrush="{DynamicResource LuminaVideoSliderThumbBrush}"
+                                                                     ThumbBorderBrush="{DynamicResource LuminaVideoSliderThumbBorderBrush}"
+                                                                     VerticalAlignment="Center"
+                                                                     Cursor="Hand" />
+
+                                        <Button Name="PART_FullScreenButton"
+                                                Classes="video-action"
+                                                Grid.Column="6"
+                                                Margin="10,0,0,0" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </Border>
+                </Grid>
+            </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^ /template/ Button.video-action">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource LuminaVideoForegroundBrush}" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Width" Value="36" />
+            <Setter Property="Height" Value="36" />
+            <Setter Property="Padding" Value="9" />
+            <Setter Property="CornerRadius" Value="6" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+
+        <Style Selector="^ /template/ Button.video-action:pointerover">
+            <Setter Property="Background" Value="{DynamicResource LuminaVideoButtonHoverBackgroundBrush}" />
+        </Style>
+
+        <Style Selector="^ /template/ Button.video-action:pressed">
+            <Setter Property="Background" Value="{DynamicResource LuminaVideoButtonPressedBackgroundBrush}" />
+        </Style>
+    </ControlTheme>
+
+</ResourceDictionary>

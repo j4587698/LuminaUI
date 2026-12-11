@@ -8,4 +8,5 @@ public interface IVisualVideoPlayer
 {
     Control CreateVideoVisual();
     void SetVideoStretch(Stretch stretch);
+    void DetachVideoVisual() { }
 }

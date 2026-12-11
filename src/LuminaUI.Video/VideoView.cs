@@ -5,9 +5,15 @@ using Avalonia.VisualTree;
 
 namespace LuminaUI.Video;
 
-/// <summary>Owns its player and disposes it when replaced or detached from the visual tree.</summary>
+/// <summary>
+/// Displays an <see cref="IVideoPlayer"/>. By default (<see cref="AutoDisposePlayer"/> = <see langword="true"/>),
+/// the view owns its player and disposes it when replaced or detached from the visual tree.
+/// Set <see cref="AutoDisposePlayer"/> to <see langword="false"/> to keep the player alive across visual detaches (e.g., tab switching or reparenting).
+/// </summary>
 public sealed class VideoView : Decorator
 {
+    private bool surfaceAttached;
+
     public VideoView() => ClipToBounds = true;
 
     public static readonly StyledProperty<IVideoPlayer?> PlayerProperty =
@@ -16,8 +22,12 @@ public sealed class VideoView : Decorator
     public static readonly StyledProperty<Stretch> StretchProperty =
         AvaloniaProperty.Register<VideoView, Stretch>(nameof(Stretch), Stretch.Uniform);
 
+    public static readonly StyledProperty<bool> AutoDisposePlayerProperty =
+        AvaloniaProperty.Register<VideoView, bool>(nameof(AutoDisposePlayer), true);
+
     public IVideoPlayer? Player { get => GetValue(PlayerProperty); set => SetValue(PlayerProperty, value); }
     public Stretch Stretch { get => GetValue(StretchProperty); set => SetValue(StretchProperty, value); }
+    public bool AutoDisposePlayer { get => GetValue(AutoDisposePlayerProperty); set => SetValue(AutoDisposePlayerProperty, value); }
 
     static VideoView()
     {
@@ -31,21 +41,22 @@ public sealed class VideoView : Decorator
         {
             if (change.OldValue is IVideoPlayer old)
             {
-                old.FrameChanged -= OnFrameChanged;
-                (old as ICompositionVideoPlayer)?.DetachVideoSurface();
-                Child = null;
-                old.Dispose();
+                DetachSurface(old);
+                if (AutoDisposePlayer)
+                    old.Dispose();
             }
             if (change.NewValue is IVideoPlayer current && this.IsAttachedToVisualTree())
             {
-                current.FrameChanged += OnFrameChanged;
                 AttachSurface(current);
             }
         }
         else if (change.Property == BoundsProperty || change.Property == StretchProperty)
         {
-            (Player as ICompositionVideoPlayer)?.UpdateVideoSurfaceLayout(Bounds.Size, Stretch);
-            (Player as IVisualVideoPlayer)?.SetVideoStretch(Stretch);
+            if (surfaceAttached)
+            {
+                (Player as ICompositionVideoPlayer)?.UpdateVideoSurfaceLayout(Bounds.Size, Stretch);
+                (Player as IVisualVideoPlayer)?.SetVideoStretch(Stretch);
+            }
         }
     }
 
@@ -53,15 +64,19 @@ public sealed class VideoView : Decorator
     {
         base.OnAttachedToVisualTree(e);
         if (Player is not null)
-        {
-            Player.FrameChanged += OnFrameChanged;
             AttachSurface(Player);
-        }
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        Player = null;
+        if (AutoDisposePlayer)
+        {
+            Player = null;
+        }
+        else if (Player is { } current)
+        {
+            DetachSurface(current);
+        }
         base.OnDetachedFromVisualTree(e);
     }
 
@@ -69,14 +84,29 @@ public sealed class VideoView : Decorator
 
     private void AttachSurface(IVideoPlayer player)
     {
+        if (surfaceAttached) return;
+        surfaceAttached = true;
+        player.FrameChanged += OnFrameChanged;
         if (player is IVisualVideoPlayer visual)
         {
             Child = visual.CreateVideoVisual();
             visual.SetVideoStretch(Stretch);
         }
-        if (player is not ICompositionVideoPlayer composition) return;
-        composition.AttachVideoSurface(this);
-        composition.UpdateVideoSurfaceLayout(Bounds.Size, Stretch);
+        if (player is ICompositionVideoPlayer composition)
+        {
+            composition.AttachVideoSurface(this);
+            composition.UpdateVideoSurfaceLayout(Bounds.Size, Stretch);
+        }
+    }
+
+    private void DetachSurface(IVideoPlayer player)
+    {
+        if (!surfaceAttached) return;
+        surfaceAttached = false;
+        player.FrameChanged -= OnFrameChanged;
+        (player as ICompositionVideoPlayer)?.DetachVideoSurface();
+        Child = null;
+        (player as IVisualVideoPlayer)?.DetachVideoVisual();
     }
 
     public override void Render(DrawingContext context)
@@ -86,7 +116,6 @@ public sealed class VideoView : Decorator
         var source = new Rect(frame.Size);
         var scale = Stretch.CalculateSize(Bounds.Size, frame.Size);
         var destination = new Rect((Bounds.Width - scale.Width) / 2, (Bounds.Height - scale.Height) / 2, scale.Width, scale.Height);
-        using (context.PushClip(new Rect(Bounds.Size)))
-            context.DrawImage(frame, source, destination);
+        context.DrawImage(frame, source, destination);
     }
 }

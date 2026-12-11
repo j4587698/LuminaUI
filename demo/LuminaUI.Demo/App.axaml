@@ -6,6 +6,7 @@
              xmlns:treeDataGrid="clr-namespace:LuminaUI.TreeDataGrid;assembly=LuminaUI.TreeDataGrid"
              xmlns:charts="clr-namespace:LuminaUI.Charts;assembly=LuminaUI.Charts"
              xmlns:markdown="clr-namespace:LuminaUI.Markdown;assembly=LuminaUI.Markdown"
+             xmlns:video="clr-namespace:LuminaUI.Video;assembly=LuminaUI.Video"
              xmlns:icons="clr-namespace:Material.Icons.Avalonia;assembly=Material.Icons.Avalonia"
              x:Class="LuminaUI.Demo.App"
              Name="LuminaUI Demo"
@@ -20,5 +21,6 @@
         <treeDataGrid:LuminaTreeDataGridTheme />
         <charts:LuminaChartsTheme />
         <markdown:LuminaMarkdownTheme />
+        <video:LuminaVideoTheme />
     </Application.Styles>
 </Application>

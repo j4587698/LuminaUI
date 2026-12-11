@@ -105,9 +105,11 @@ public partial class VideoShowcasePage : LuminaPage
 
     private void UpdateRendererStatus()
     {
-        RendererStatus.Text = _player is not null && DemoPlatformServices.GetVideoRenderingMode is { } getMode
-            ? getMode(_player)
-            : string.Empty;
+        RendererStatus.Text = _player is null
+            ? string.Empty
+            : DemoPlatformServices.GetVideoRenderingMode?.Invoke(_player)
+              ?? _player.RenderingMode
+              ?? string.Empty;
     }
 
     private async void OnBrowseClick(object? sender, RoutedEventArgs e)
