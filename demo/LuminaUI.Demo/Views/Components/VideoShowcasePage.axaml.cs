@@ -71,6 +71,10 @@ public partial class VideoShowcasePage : LuminaPage
                     _player.Dispose();
                 _player = null;
             }
+            PlayerControl.IsVisible = false;
+            SourcePanel.IsVisible = false;
+            UnsupportedMessage.IsVisible = false;
+            UpdateRendererStatus();
             ShowError(ex.Message);
         }
     }

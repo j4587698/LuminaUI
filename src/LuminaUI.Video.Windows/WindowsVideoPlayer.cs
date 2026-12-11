@@ -107,16 +107,20 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
                 });
                 player.MediaFailed += (_, e) =>
                 {
+                    var mediaError = e.Error;
                     var message = e.ErrorMessage;
                     var exception = e.ExtendedErrorCode;
-                    Post(current, () => Fail(message, exception));
+                    Post(current, () => Fail(
+                        FormatMediaFailure(mediaError, message, exception),
+                        exception,
+                        MapMediaPlayerError(mediaError)));
                 };
                 mediaSource = MediaSource.CreateFromUri(value);
                 SetState(VideoPlaybackState.Opening);
                 player.Source = mediaSource;
                 UpdateTimerState();
             }
-            catch (Exception ex) { Fail(ex.Message, ex); }
+            catch (Exception ex) { Fail(ex.Message, ex, MapException(ex)); }
         }
     }
 
@@ -210,11 +214,48 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     private void SetBuffering(double value) { if (buffering == value) return; buffering = value; Notify(nameof(BufferingProgress)); }
     private void Post(int current, Action action) => Dispatcher.UIThread.Post(() => { if (!disposed && generation == current) action(); });
 
-    private void Fail(string message, Exception? ex)
+    private void Fail(string message, Exception? ex, VideoErrorCode code = VideoErrorCode.Unknown)
     {
         SetState(VideoPlaybackState.Failed);
         UpdateTimerState();
-        Error?.Invoke(this, new VideoErrorEventArgs(string.IsNullOrWhiteSpace(message) ? "Windows media playback failed." : message, ex));
+        Error?.Invoke(this, new VideoErrorEventArgs(
+            string.IsNullOrWhiteSpace(message) ? "Windows media playback failed." : message,
+            ex,
+            code));
+    }
+
+    private static VideoErrorCode MapMediaPlayerError(MediaPlayerError error) => error switch
+    {
+        MediaPlayerError.NetworkError => VideoErrorCode.NetworkOrLoadFailed,
+        MediaPlayerError.DecodingError => VideoErrorCode.DecodeFailed,
+        MediaPlayerError.SourceNotSupported => VideoErrorCode.UnsupportedFormat,
+        _ => VideoErrorCode.Unknown,
+    };
+
+    private static VideoErrorCode MapException(Exception ex) => ex switch
+    {
+        FileNotFoundException => VideoErrorCode.SourceNotFound,
+        ArgumentException => VideoErrorCode.InvalidSource,
+        _ => VideoErrorCode.Unknown,
+    };
+
+    private static string FormatMediaFailure(MediaPlayerError error, string? message, Exception? extendedError)
+    {
+        if (!string.IsNullOrWhiteSpace(message))
+            return message;
+
+        var summary = error switch
+        {
+            MediaPlayerError.NetworkError => "Windows media network error.",
+            MediaPlayerError.DecodingError => "Windows media decoding failed.",
+            MediaPlayerError.SourceNotSupported => "The media format or codec is not supported on Windows.",
+            MediaPlayerError.Aborted => "Windows media playback was aborted.",
+            _ => "Windows media playback failed.",
+        };
+
+        return extendedError is not null && !string.IsNullOrWhiteSpace(extendedError.Message)
+            ? $"{summary} ({extendedError.Message})"
+            : summary;
     }
 
     private void UpdateTimerState()
@@ -294,7 +335,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
                 CopyFrame(session.NaturalVideoWidth, session.NaturalVideoHeight);
             }
         }
-        catch (Exception ex) { Fail(ex.Message, ex); }
+        catch (Exception ex) { Fail(ex.Message, ex, VideoErrorCode.RenderFailed); }
     }
 
     private unsafe void CopyFrame(uint width, uint height)

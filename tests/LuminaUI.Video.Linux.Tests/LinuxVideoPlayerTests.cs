@@ -29,6 +29,8 @@ public class LinuxVideoPlayerTests
     public void MissingLibMpvReportsInstallationInstructions()
     {
         Assert.SkipUnless(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("LUMINA_TEST_MISSING_MPV") == "1", "Requires Linux with libmpv unavailable.");
+        Assert.False(LinuxVideoPlayer.TryCheckAvailability(out var reason));
+        Assert.Contains("Install libmpv", reason);
         var error = Assert.Throws<InvalidOperationException>(() => new LinuxVideoPlayer());
         Assert.Contains("Install libmpv", error.Message);
         Assert.IsType<DllNotFoundException>(error.InnerException);
@@ -38,14 +40,18 @@ public class LinuxVideoPlayerTests
     public void MissingFileAndUnsupportedSourceReportErrors()
     {
         RequireLibMpv();
+        Assert.True(LinuxVideoPlayer.TryCheckAvailability(out var reason));
+        Assert.Null(reason);
         using var player = new LinuxVideoPlayer();
         VideoErrorEventArgs? error = null;
         player.Error += (_, e) => error = e;
         player.Source = new Uri(Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".mp4"));
         Assert.Equal(VideoPlaybackState.Failed, player.State);
+        Assert.Equal(VideoErrorCode.SourceNotFound, error?.Code);
         Assert.IsType<FileNotFoundException>(error?.Exception);
         player.Source = new Uri("ftp://example.com/a");
         Assert.Equal(VideoPlaybackState.Failed, player.State);
+        Assert.Equal(VideoErrorCode.InvalidSource, error?.Code);
         Assert.IsType<ArgumentException>(error?.Exception);
         player.Source = null;
         Assert.Equal(VideoPlaybackState.Empty, player.State);
@@ -162,6 +168,34 @@ public class LinuxVideoPlayerTests
         player.Play();
         await WaitFor(() => error is not null, error: () => null);
         Assert.Equal(VideoPlaybackState.Failed, player.State);
+        Assert.Equal(VideoErrorCode.NetworkOrLoadFailed, error!.Code);
+        Assert.False(string.IsNullOrWhiteSpace(error.Message));
+    }
+
+    [AvaloniaFact]
+    public async Task CorruptedFileReportsUnsupportedOrDecodeError()
+    {
+        RequireLibMpv();
+        var badFile = Path.Combine(Path.GetTempPath(), $"lumina-corrupt-{Guid.NewGuid():N}.mp4");
+        await File.WriteAllBytesAsync(badFile, [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        try
+        {
+            using var player = new LinuxVideoPlayer();
+            VideoErrorEventArgs? error = null;
+            player.Error += (_, e) => error = e;
+            player.Source = new Uri(badFile);
+            player.Play();
+            await WaitFor(() => error is not null, error: () => null);
+            Assert.Equal(VideoPlaybackState.Failed, player.State);
+            Assert.True(
+                error!.Code is VideoErrorCode.UnsupportedFormat or VideoErrorCode.DecodeFailed,
+                $"Expected UnsupportedFormat or DecodeFailed, got {error.Code} ({error.Message})");
+            Assert.False(string.IsNullOrWhiteSpace(error.Message));
+        }
+        finally
+        {
+            if (File.Exists(badFile)) File.Delete(badFile);
+        }
     }
 
     [AvaloniaFact]

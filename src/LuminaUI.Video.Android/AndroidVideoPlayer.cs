@@ -86,7 +86,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 player.Prepare();
                 UpdateTimerState();
             }
-            catch (Exception ex) { Fail(ex.Message, ex); }
+            catch (Exception ex) { Fail(ex.Message, ex, MapException(ex)); }
         }
     }
 
@@ -220,7 +220,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             surfaceError = exception;
             player.Pause();
-            Fail(exception.Message, exception);
+            Fail(exception.Message, exception, VideoErrorCode.RenderFailed);
         }
     }
 
@@ -229,7 +229,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (disposed || source is null || state == VideoPlaybackState.Failed) return;
         if (player.PlayerError is { } error)
         {
-            Fail(error.Message ?? "Android playback failed.", error);
+            Fail(FormatPlaybackError(error), error, MapPlaybackException(error));
             return;
         }
         SetPosition(TimeSpan.FromMilliseconds(Math.Max(0, player.CurrentPosition)));
@@ -309,11 +309,39 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private void SetPosition(TimeSpan value) { if (position != value) { position = value; Notify(nameof(Position)); } }
     private void SetDuration(TimeSpan? value) { if (duration != value) { duration = value; Notify(nameof(Duration)); } }
     private void SetBuffering(double value) { if (buffering != value) { buffering = value; Notify(nameof(BufferingProgress)); } }
-    private void Fail(string message, Exception? ex)
+    private void Fail(string message, Exception? ex, VideoErrorCode code = VideoErrorCode.Unknown)
     {
         SetState(VideoPlaybackState.Failed);
         UpdateTimerState();
-        Error?.Invoke(this, new VideoErrorEventArgs(message, ex));
+        Error?.Invoke(this, new VideoErrorEventArgs(message, ex, code));
+    }
+
+    private static VideoErrorCode MapException(Exception ex) => ex switch
+    {
+        FileNotFoundException => VideoErrorCode.SourceNotFound,
+        ArgumentException => VideoErrorCode.InvalidSource,
+        InvalidOperationException when ex.Message.Contains("surface", StringComparison.OrdinalIgnoreCase) => VideoErrorCode.RenderFailed,
+        _ => VideoErrorCode.Unknown,
+    };
+
+    private static VideoErrorCode MapPlaybackException(PlaybackException? error)
+    {
+        if (error is null) return VideoErrorCode.Unknown;
+        var code = error.ErrorCode;
+        if (code == 2005) return VideoErrorCode.SourceNotFound; // ERROR_CODE_IO_FILE_NOT_FOUND
+        if (code is >= 2000 and < 3000) return VideoErrorCode.NetworkOrLoadFailed;
+        if (code is >= 3000 and < 4000) return VideoErrorCode.UnsupportedFormat;
+        if (code is >= 4000 and < 5000) return VideoErrorCode.DecodeFailed;
+        if (code is >= 5000 and < 6000) return VideoErrorCode.RenderFailed;
+        return VideoErrorCode.Unknown;
+    }
+
+    private static string FormatPlaybackError(PlaybackException? error)
+    {
+        if (error is null) return "Android playback failed.";
+        if (!string.IsNullOrWhiteSpace(error.Message))
+            return error.Message;
+        return $"Android playback failed ({error.ErrorCodeName}).";
     }
 
     public void Dispose()
@@ -339,7 +367,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         public void OnPlayerError(PlaybackException? error)
         {
             if (!owner.disposed)
-                owner.Fail(error?.Message ?? "Android playback failed.", error);
+                owner.Fail(FormatPlaybackError(error), error, MapPlaybackException(error));
         }
         public void OnVideoSizeChanged(VideoSize? videoSize)
         {

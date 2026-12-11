@@ -23,9 +23,18 @@ internal static unsafe class MpvNative
     public const int MPV_FORMAT_INT64 = 4;
     public const int MPV_FORMAT_DOUBLE = 5;
 
+    // mpv_error
+    public const int MPV_ERROR_LOADING_FAILED = -13;
+    public const int MPV_ERROR_AO_INIT_FAILED = -14;
+    public const int MPV_ERROR_VO_INIT_FAILED = -15;
+    public const int MPV_ERROR_NOTHING_TO_PLAY = -16;
+    public const int MPV_ERROR_UNKNOWN_FORMAT = -17;
+    public const int MPV_ERROR_UNSUPPORTED = -18;
+
     // mpv_event_id
     public const int MPV_EVENT_NONE = 0;
     public const int MPV_EVENT_SHUTDOWN = 1;
+    public const int MPV_EVENT_LOG_MESSAGE = 2;
     public const int MPV_EVENT_START_FILE = 6;
     public const int MPV_EVENT_END_FILE = 7;
     public const int MPV_EVENT_FILE_LOADED = 8;
@@ -70,6 +79,15 @@ internal static unsafe class MpvNative
         public int Error;
         public ulong ReplyUserdata;
         public IntPtr Data;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MpvEventLogMessage
+    {
+        public IntPtr Prefix;
+        public IntPtr Level;
+        public IntPtr Text;
+        public int LogLevel;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -241,6 +259,11 @@ internal static unsafe class MpvNative
         ulong replyUserdata,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string name,
         int format);
+
+    [DllImport(LibMpvName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int mpv_request_log_messages(
+        IntPtr ctx,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string minLevel);
 
     [DllImport(LibMpvName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int mpv_command(IntPtr ctx, IntPtr* args);

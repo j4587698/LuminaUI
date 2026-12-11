@@ -5,6 +5,18 @@ namespace LuminaUI.Video;
 
 public enum VideoPlaybackState { Empty, Opening, Playing, Paused, Stopped, Ended, Failed }
 
+public enum VideoErrorCode
+{
+    Unknown,
+    BackendUnavailable,
+    InvalidSource,
+    SourceNotFound,
+    NetworkOrLoadFailed,
+    UnsupportedFormat,
+    DecodeFailed,
+    RenderFailed,
+}
+
 /// <summary>All members and notifications are confined to the Avalonia UI thread.</summary>
 public interface IVideoPlayer : INotifyPropertyChanged, IDisposable
 {
@@ -29,8 +41,12 @@ public interface IVideoPlayer : INotifyPropertyChanged, IDisposable
     void Seek(TimeSpan position);
 }
 
-public sealed class VideoErrorEventArgs(string message, Exception? exception = null) : EventArgs
+public sealed class VideoErrorEventArgs(
+    string message,
+    Exception? exception = null,
+    VideoErrorCode code = VideoErrorCode.Unknown) : EventArgs
 {
     public string Message { get; } = message;
     public Exception? Exception { get; } = exception;
+    public VideoErrorCode Code { get; } = code;
 }

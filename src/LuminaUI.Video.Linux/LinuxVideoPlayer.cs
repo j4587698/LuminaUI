@@ -57,14 +57,43 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private string renderingMode = "GPU (libmpv OpenGL)";
     private string? activeHwdec;
 
+    private const string InstallInstructions =
+        "libmpv is unavailable. Install libmpv for your Linux distribution " +
+        "(Ubuntu/Debian: sudo apt install libmpv2; Fedora: sudo dnf install mpv-libs; Arch: sudo pacman -S mpv).";
+
     private int playbackGeneration;
     private long activeEntryId = -1;
+    private string? lastErrorLog;
     private bool openedForCurrentSource;
     private bool stopRequested;
     private bool fileLoadedInMpv;
     private bool pendingPlayAfterRendererInit;
     private bool disposed;
     private bool pendingMpvDestroyOnGlDeinit;
+
+    /// <summary>
+    /// Checks whether the Linux <c>libmpv</c> backend can be loaded on the current machine without throwing.
+    /// </summary>
+    public static bool TryCheckAvailability(out string? errorMessage)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            errorMessage = "The libmpv backend is supported on Linux only.";
+            return false;
+        }
+
+        try
+        {
+            MpvNative.EnsureLoaded();
+            errorMessage = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            errorMessage = InstallInstructions;
+            return false;
+        }
+    }
 
     public LinuxVideoPlayer()
     {
@@ -77,8 +106,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
-            throw new InvalidOperationException(
-                "libmpv is unavailable. Install libmpv (for example: sudo apt install libmpv2) for your Linux distribution.", ex);
+            throw new InvalidOperationException(InstallInstructions, ex);
         }
 
         mpv = MpvNative.mpv_create();
@@ -104,6 +132,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             if (initErr < 0)
                 throw new InvalidOperationException($"libmpv initialization failed: {MpvNative.GetErrorString(initErr)}");
 
+            MpvNative.mpv_request_log_messages(mpv, "error");
             MpvNative.mpv_observe_property(mpv, PropDuration, "duration", MpvNative.MPV_FORMAT_DOUBLE);
             MpvNative.mpv_observe_property(mpv, PropPause, "pause", MpvNative.MPV_FORMAT_FLAG);
             MpvNative.mpv_observe_property(mpv, PropEofReached, "eof-reached", MpvNative.MPV_FORMAT_FLAG);
@@ -214,7 +243,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         ThrowIfDisposed();
         if (source is null)
         {
-            Fail("Cannot play because Source is not set.", null);
+            Fail("Cannot play because Source is not set.", null, VideoErrorCode.InvalidSource);
             return;
         }
 
@@ -264,6 +293,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (disposed || source is null || stopRequested)
             return;
 
+        lastErrorLog = null;
         MpvNative.SetFlag(mpv, "pause", false);
         ApplyAudioSettings();
         ApplyStretchSettings();
@@ -272,7 +302,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         var err = MpvNative.Command(mpv, "loadfile", mediaArg, "replace");
         if (err < 0)
         {
-            Fail($"libmpv could not start playback: {MpvNative.GetErrorString(err)}", null);
+            Fail($"libmpv could not start playback: {MpvNative.GetErrorString(err)}", null, VideoErrorCode.NetworkOrLoadFailed);
         }
     }
 
@@ -520,6 +550,9 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
     internal void ActivateSoftwareRenderer()
     {
+        int createErr = 0;
+        bool created = false;
+
         lock (renderLock)
         {
             if (disposed || mpv == IntPtr.Zero || glRenderCtx != IntPtr.Zero || swRenderCtx != IntPtr.Zero)
@@ -542,22 +575,31 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                     Data = IntPtr.Zero,
                 };
 
-                var err = MpvNative.mpv_render_context_create(out swRenderCtx, mpv, parameters);
-                if (err < 0 || swRenderCtx == IntPtr.Zero)
+                createErr = MpvNative.mpv_render_context_create(out swRenderCtx, mpv, parameters);
+                if (createErr < 0 || swRenderCtx == IntPtr.Zero)
                 {
                     swRenderCtx = IntPtr.Zero;
-                    return;
+                    pendingPlayAfterRendererInit = false;
+                }
+                else
+                {
+                    MpvNative.mpv_render_context_set_update_callback(
+                        swRenderCtx,
+                        Marshal.GetFunctionPointerForDelegate(swUpdateCallback),
+                        IntPtr.Zero);
+                    created = true;
                 }
             }
             finally
             {
                 Marshal.FreeCoTaskMem(apiTypePtr);
             }
+        }
 
-            MpvNative.mpv_render_context_set_update_callback(
-                swRenderCtx,
-                Marshal.GetFunctionPointerForDelegate(swUpdateCallback),
-                IntPtr.Zero);
+        if (!created)
+        {
+            Fail($"libmpv could not initialize software video rendering ({MpvNative.GetErrorString(createErr)}).", null, VideoErrorCode.RenderFailed);
+            return;
         }
 
         UpdateRenderingMode();
@@ -622,7 +664,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
         if (rawW > MaxDimension || rawH > MaxDimension)
         {
-            Fail("libmpv returned unsupported video dimensions.", null);
+            Fail("libmpv returned unsupported video dimensions.", null, VideoErrorCode.RenderFailed);
             return;
         }
 
@@ -631,7 +673,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         var totalBytes = (long)width * height * 4;
         if (totalBytes <= 0 || totalBytes > MaxFrameBytes)
         {
-            Fail("The libmpv video frame exceeds the 128 MiB limit.", null);
+            Fail("The libmpv video frame exceeds the 128 MiB limit.", null, VideoErrorCode.RenderFailed);
             return;
         }
 
@@ -685,7 +727,10 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
                 var err = MpvNative.mpv_render_context_render(ctx, parameters);
                 if (err < 0)
+                {
+                    Fail($"libmpv failed to render video frame ({MpvNative.GetErrorString(err)}).", null, VideoErrorCode.RenderFailed);
                     return;
+                }
             }
             finally
             {
@@ -719,6 +764,10 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
             switch (ev->EventId)
             {
+                case MpvNative.MPV_EVENT_LOG_MESSAGE:
+                    HandleLogMessage(ev->Data);
+                    break;
+
                 case MpvNative.MPV_EVENT_START_FILE:
                     if (ev->Data != IntPtr.Zero)
                     {
@@ -758,6 +807,20 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
     }
 
+    private void HandleLogMessage(IntPtr data)
+    {
+        if (data == IntPtr.Zero)
+            return;
+
+        var msg = (MpvNative.MpvEventLogMessage*)data;
+        var text = msg->Text == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(msg->Text)?.Trim();
+        if (string.IsNullOrWhiteSpace(text))
+            return;
+
+        var prefix = msg->Prefix == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(msg->Prefix)?.Trim();
+        lastErrorLog = string.IsNullOrWhiteSpace(prefix) ? text : $"{prefix}: {text}";
+    }
+
     private void HandleEndFile(IntPtr data)
     {
         if (data == IntPtr.Zero)
@@ -773,8 +836,8 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (endData->Reason == MpvNative.MPV_END_FILE_REASON_ERROR)
         {
             fileLoadedInMpv = false;
-            var reasonText = endData->Error < 0 ? MpvNative.GetErrorString(endData->Error) : "unknown error";
-            Fail($"libmpv could not play the video ({reasonText}). Check the source and network connection.", null);
+            var (code, message) = ClassifyMpvError(endData->Error, lastErrorLog);
+            Fail(message, null, code);
             return;
         }
 
@@ -786,6 +849,45 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             SetState(VideoPlaybackState.Ended);
             Ended?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    private static (VideoErrorCode Code, string Message) ClassifyMpvError(int mpvError, string? detail)
+    {
+        var hasCodecDetail = detail is not null &&
+            (detail.Contains("decoder", StringComparison.OrdinalIgnoreCase) ||
+             detail.Contains("codec", StringComparison.OrdinalIgnoreCase));
+        var hasFormatDetail = detail is not null &&
+            (detail.Contains("format", StringComparison.OrdinalIgnoreCase) ||
+             detail.Contains("demux", StringComparison.OrdinalIgnoreCase) ||
+             detail.Contains("Invalid data", StringComparison.OrdinalIgnoreCase));
+
+        var code = mpvError switch
+        {
+            MpvNative.MPV_ERROR_UNKNOWN_FORMAT => hasCodecDetail ? VideoErrorCode.DecodeFailed : VideoErrorCode.UnsupportedFormat,
+            MpvNative.MPV_ERROR_NOTHING_TO_PLAY => hasCodecDetail ? VideoErrorCode.DecodeFailed : VideoErrorCode.UnsupportedFormat,
+            MpvNative.MPV_ERROR_UNSUPPORTED => VideoErrorCode.UnsupportedFormat,
+            MpvNative.MPV_ERROR_VO_INIT_FAILED or MpvNative.MPV_ERROR_AO_INIT_FAILED => VideoErrorCode.RenderFailed,
+            MpvNative.MPV_ERROR_LOADING_FAILED when hasCodecDetail => VideoErrorCode.DecodeFailed,
+            MpvNative.MPV_ERROR_LOADING_FAILED when hasFormatDetail => VideoErrorCode.UnsupportedFormat,
+            MpvNative.MPV_ERROR_LOADING_FAILED => VideoErrorCode.NetworkOrLoadFailed,
+            _ when hasCodecDetail => VideoErrorCode.DecodeFailed,
+            _ when hasFormatDetail => VideoErrorCode.UnsupportedFormat,
+            _ => VideoErrorCode.Unknown,
+        };
+
+        var reasonText = mpvError < 0 ? MpvNative.GetErrorString(mpvError) : "unknown error";
+        var summary = code switch
+        {
+            VideoErrorCode.DecodeFailed => $"libmpv could not decode the video ({reasonText}).",
+            VideoErrorCode.UnsupportedFormat => $"Unsupported or corrupted media format ({reasonText}).",
+            VideoErrorCode.NetworkOrLoadFailed => $"libmpv could not load the media source ({reasonText}). Check the source and network connection.",
+            VideoErrorCode.RenderFailed => $"libmpv video/audio output initialization failed ({reasonText}).",
+            _ => $"libmpv could not play the video ({reasonText}).",
+        };
+
+        return string.IsNullOrWhiteSpace(detail)
+            ? (code, summary)
+            : (code, $"{summary} Details: {detail}");
     }
 
     private void HandlePropertyChange(ulong propertyId, IntPtr data)
@@ -883,6 +985,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         fileLoadedInMpv = false;
         openedForCurrentSource = false;
         activeEntryId = -1;
+        lastErrorLog = null;
 
         MpvNative.Command(mpv, "stop");
         ClearSoftwareFrame();
@@ -906,7 +1009,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             source = null;
             OnPropertyChanged(nameof(Source));
-            Fail("Source must be an absolute file, HTTP or HTTPS URI.", new ArgumentException("Source must be an absolute URI.", nameof(value)));
+            Fail("Source must be an absolute file, HTTP or HTTPS URI.", new ArgumentException("Source must be an absolute URI.", nameof(value)), VideoErrorCode.InvalidSource);
             return;
         }
 
@@ -916,7 +1019,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             source = null;
             OnPropertyChanged(nameof(Source));
-            Fail($"Unsupported URI scheme '{value.Scheme}'.", new ArgumentException($"Unsupported URI scheme '{value.Scheme}'.", nameof(value)));
+            Fail($"Unsupported URI scheme '{value.Scheme}'.", new ArgumentException($"Unsupported URI scheme '{value.Scheme}'.", nameof(value)), VideoErrorCode.InvalidSource);
             return;
         }
 
@@ -924,7 +1027,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             source = null;
             OnPropertyChanged(nameof(Source));
-            Fail($"Video file not found: {value.LocalPath}", new FileNotFoundException("Video file not found.", value.LocalPath));
+            Fail($"Video file not found: {value.LocalPath}", new FileNotFoundException("Video file not found.", value.LocalPath), VideoErrorCode.SourceNotFound);
             return;
         }
 
@@ -1019,12 +1122,12 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
     }
 
-    private void Fail(string message, Exception? exception)
+    private void Fail(string message, Exception? exception, VideoErrorCode code = VideoErrorCode.Unknown)
     {
         playbackGeneration++;
         fileLoadedInMpv = false;
         SetState(VideoPlaybackState.Failed);
-        Error?.Invoke(this, new VideoErrorEventArgs(message, exception));
+        Error?.Invoke(this, new VideoErrorEventArgs(message, exception, code));
     }
 
     private void SetState(VideoPlaybackState value)
