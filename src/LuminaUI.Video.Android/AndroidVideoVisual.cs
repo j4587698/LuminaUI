@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Android.Graphics;
 using Android.Opengl;
 using Android.Views;
@@ -246,6 +247,8 @@ internal sealed class AndroidVideoVisual : Control
 
     private sealed class DirectOesState(AndroidVideoVisual host, AndroidVideoPlayer owner)
     {
+        private static readonly ConcurrentQueue<(int TextureId, long EglContextHandle)> PendingDeleteTextures = new();
+
         private readonly AndroidVideoVisual host = host;
         private readonly object sync = new();
         private readonly float[] transform = new float[16];
@@ -253,6 +256,7 @@ internal sealed class AndroidVideoVisual : Control
         private Surface? surface;
         private DirectFrameListener? listener;
         private int textureId;
+        private long ownerGlContextHandle;
         private int active, pending, generation;
         private bool initialized, hasFrame, failedOrFallback;
         private int videoWidth, videoHeight;
@@ -284,17 +288,22 @@ internal sealed class AndroidVideoVisual : Control
             Surface? oldSurface;
             SurfaceTexture? oldTexture;
             DirectFrameListener? oldListener;
+            int oldTextureId;
+            long oldContextHandle;
             lock (sync)
             {
                 oldSurface = surface;
                 oldTexture = texture;
                 oldListener = listener;
+                oldTextureId = textureId;
+                oldContextHandle = ownerGlContextHandle;
                 surface = null;
                 texture = null;
                 listener = null;
                 hasFrame = false;
                 initialized = false;
                 textureId = 0;
+                ownerGlContextHandle = 0;
             }
             oldTexture?.SetOnFrameAvailableListener(null);
             if (oldSurface is not null || oldTexture is not null)
@@ -307,8 +316,58 @@ internal sealed class AndroidVideoVisual : Control
                     oldSurface?.Dispose();
                     oldTexture?.Dispose();
                     oldListener?.Dispose();
+                    if (oldTextureId != 0 && oldContextHandle != 0)
+                        PendingDeleteTextures.Enqueue((oldTextureId, oldContextHandle));
                 });
             }
+            else if (oldTextureId != 0 && oldContextHandle != 0)
+            {
+                PendingDeleteTextures.Enqueue((oldTextureId, oldContextHandle));
+            }
+        }
+
+        internal static void DrainPendingDeleteTextures(GRContext? grContext)
+        {
+            if (PendingDeleteTextures.IsEmpty) return;
+            var currentCtx = GetCurrentEglContextHandle();
+            if (currentCtx == 0) return;
+
+            List<int>? toDelete = null;
+            List<(int TextureId, long EglContextHandle)>? keep = null;
+            int count = PendingDeleteTextures.Count;
+            for (int i = 0; i < count && PendingDeleteTextures.TryDequeue(out var entry); i++)
+            {
+                if (entry.TextureId == 0) continue;
+                if (entry.EglContextHandle == currentCtx)
+                {
+                    toDelete ??= new List<int>();
+                    toDelete.Add(entry.TextureId);
+                }
+                else
+                {
+                    keep ??= new List<(int, long)>();
+                    if (keep.Count < 32) keep.Add(entry);
+                }
+            }
+
+            if (keep is not null)
+            {
+                foreach (var entry in keep)
+                    PendingDeleteTextures.Enqueue(entry);
+            }
+
+            if (toDelete is { Count: > 0 })
+            {
+                GLES20.GlDeleteTextures(toDelete.Count, toDelete.ToArray(), 0);
+                grContext?.ResetContext();
+            }
+        }
+
+        private static long GetCurrentEglContextHandle()
+        {
+            var ctx = EGL14.EglGetCurrentContext();
+            if (ctx is null || ctx.Equals(EGL14.EglNoContext)) return 0;
+            return ctx.NativeHandle;
         }
 
         public void RenderToSkia(ImmediateDrawingContext context, Avalonia.Rect bounds, Stretch stretch)
@@ -330,6 +389,8 @@ internal sealed class AndroidVideoVisual : Control
                 TriggerFallback();
                 return;
             }
+
+            DrainPendingDeleteTextures(grContext);
 
             if (!initialized)
             {
@@ -419,17 +480,21 @@ internal sealed class AndroidVideoVisual : Control
 
         private bool InitializeOnGlThread(GRContext grContext)
         {
+            int generatedTextureId = 0;
             try
             {
+                DrainPendingDeleteTextures(grContext);
                 var extensions = GLES20.GlGetString(GLES20.GlExtensions) ?? string.Empty;
                 if (!extensions.Contains("GL_OES_EGL_image_external", StringComparison.Ordinal))
                     return false;
 
+                var glCtxHandle = GetCurrentEglContextHandle();
                 int[] ids = new int[1];
                 GLES20.GlGenTextures(1, ids, 0);
-                if (ids[0] == 0) return false;
+                generatedTextureId = ids[0];
+                if (generatedTextureId == 0) return false;
 
-                GLES20.GlBindTexture(ExternalTexture, ids[0]);
+                GLES20.GlBindTexture(ExternalTexture, generatedTextureId);
                 GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMinFilter, GLES20.GlLinear);
                 GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMagFilter, GLES20.GlLinear);
                 GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapS, GLES20.GlClampToEdge);
@@ -437,7 +502,7 @@ internal sealed class AndroidVideoVisual : Control
                 GLES20.GlBindTexture(ExternalTexture, 0);
                 grContext.ResetContext();
 
-                var st = new SurfaceTexture(ids[0]);
+                var st = new SurfaceTexture(generatedTextureId);
                 var fl = new DirectFrameListener(this);
                 st.SetOnFrameAvailableListener(fl);
                 var s = new Surface(st);
@@ -445,7 +510,8 @@ internal sealed class AndroidVideoVisual : Control
                 int current;
                 lock (sync)
                 {
-                    textureId = ids[0];
+                    textureId = generatedTextureId;
+                    ownerGlContextHandle = glCtxHandle;
                     texture = st;
                     listener = fl;
                     surface = s;
@@ -463,6 +529,11 @@ internal sealed class AndroidVideoVisual : Control
             }
             catch
             {
+                if (generatedTextureId != 0)
+                {
+                    GLES20.GlDeleteTextures(1, [generatedTextureId], 0);
+                    grContext.ResetContext();
+                }
                 return false;
             }
         }
@@ -538,6 +609,7 @@ internal sealed class AndroidVideoVisual : Control
         {
             try
             {
+                DirectOesState.DrainPendingDeleteTextures(null);
                 int[] ids = new int[1];
                 GLES20.GlGenTextures(1, ids, 0);
                 textureId = ids[0];
