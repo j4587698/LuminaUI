@@ -98,7 +98,7 @@ public class VideoPlayerControl : TemplatedControl
         AvaloniaProperty.Register<VideoPlayerControl, TimeSpan>(nameof(ControlsHideDelay), TimeSpan.FromSeconds(3));
 
     private readonly DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromSeconds(3) };
-    private readonly DispatcherTimer singleClickTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private readonly DispatcherTimer singleClickTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private Panel? surface;
     private VideoView? videoView;
     private Button? centerPlayButton;
@@ -606,10 +606,11 @@ public class VideoPlayerControl : TemplatedControl
             if (fullScreenRequested is not null)
             {
                 var doubleTapTime = Application.Current?.PlatformSettings?.GetDoubleTapTime(e.Pointer.Type);
-                var delayMs = doubleTapTime is { TotalMilliseconds: > 0 } dt
-                    ? Math.Clamp(dt.TotalMilliseconds, 180, 350)
-                    : 250;
-                singleClickTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+                var delay = doubleTapTime is { Ticks: > 0 } dt
+                    ? dt
+                    : TimeSpan.FromMilliseconds(500);
+                // Add one frame of margin so timer jitter cannot fire ahead of a valid OS double-click.
+                singleClickTimer.Interval = delay + TimeSpan.FromMilliseconds(16);
                 singleClickTimer.Stop();
                 singleClickTimer.Start();
             }

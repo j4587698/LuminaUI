@@ -610,23 +610,31 @@ public class VideoPlayerControlTests
         var pointer = new Pointer(Pointer.GetNextFreeId(), PointerType.Mouse, isPrimary: true);
         var props = new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed);
 
-        // Simulate a double-click (ClickCount=1 followed by ClickCount=2 within the double-tap window).
+        // Simulate a slow double-click (400ms apart, within the 500ms default OS double-tap window).
         view.RaiseEvent(new PointerPressedEventArgs(view, pointer, view, new Point(50, 50), 1, props, KeyModifiers.None, clickCount: 1));
         Assert.Equal(VideoPlaybackState.Playing, player.State);
         Assert.Equal(0, fullScreenCount);
-
-        view.RaiseEvent(new PointerPressedEventArgs(view, pointer, view, new Point(50, 50), 2, props, KeyModifiers.None, clickCount: 2));
-        Assert.Equal(1, fullScreenCount);
-        Assert.Equal(VideoPlaybackState.Playing, player.State);
 
         await Task.Delay(400);
         Dispatcher.UIThread.RunJobs();
         Assert.Equal(VideoPlaybackState.Playing, player.State);
 
-        // Single click without a second click should toggle playback after the double-tap window.
-        view.RaiseEvent(new PointerPressedEventArgs(view, pointer, view, new Point(50, 50), 3, props, KeyModifiers.None, clickCount: 1));
+        view.RaiseEvent(new PointerPressedEventArgs(view, pointer, view, new Point(50, 50), 401, props, KeyModifiers.None, clickCount: 2));
+        Assert.Equal(1, fullScreenCount);
         Assert.Equal(VideoPlaybackState.Playing, player.State);
-        await Task.Delay(400);
+
+        var doubleTapTime = Application.Current?.PlatformSettings?.GetDoubleTapTime(PointerType.Mouse)
+            ?? TimeSpan.FromMilliseconds(500);
+        var waitMs = (int)Math.Ceiling(doubleTapTime.TotalMilliseconds) + 120;
+
+        await Task.Delay(waitMs);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(VideoPlaybackState.Playing, player.State);
+
+        // Single click without a second click should toggle playback after the double-tap window.
+        view.RaiseEvent(new PointerPressedEventArgs(view, pointer, view, new Point(50, 50), 1000, props, KeyModifiers.None, clickCount: 1));
+        Assert.Equal(VideoPlaybackState.Playing, player.State);
+        await Task.Delay(waitMs);
         Dispatcher.UIThread.RunJobs();
         Assert.Equal(VideoPlaybackState.Paused, player.State);
 
