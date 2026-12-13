@@ -69,6 +69,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private bool openedForCurrentSource;
     private bool stopRequested;
     private bool fileLoadedInMpv;
+    private bool loadInFlight;
     private bool pendingPlayAfterRendererInit;
     private bool disposed;
     private bool pendingMpvDestroyOnGlDeinit;
@@ -286,6 +287,13 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             return;
         }
 
+        if (state == VideoPlaybackState.Paused && loadInFlight)
+        {
+            MpvNative.SetFlag(mpv, "pause", false);
+            SetState(VideoPlaybackState.Opening);
+            return;
+        }
+
         if (state == VideoPlaybackState.Ended && fileLoadedInMpv)
         {
             MpvNative.Command(mpv, "seek", "0", "absolute");
@@ -299,6 +307,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         playbackGeneration++;
         stopRequested = false;
         fileLoadedInMpv = false;
+        loadInFlight = false;
         SetState(VideoPlaybackState.Opening);
 
         bool hasRenderContext;
@@ -320,11 +329,12 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
     private void StartLoadFile()
     {
-        if (disposed || source is null || stopRequested)
+        if (disposed || source is null || stopRequested || state is VideoPlaybackState.Empty or VideoPlaybackState.Stopped or VideoPlaybackState.Failed)
             return;
 
         lastErrorLog = null;
-        MpvNative.SetFlag(mpv, "pause", false);
+        bool startPaused = state == VideoPlaybackState.Paused;
+        MpvNative.SetFlag(mpv, "pause", startPaused);
         ApplyAudioSettings();
         ApplyPlaybackSettings();
         ApplyStretchSettings();
@@ -333,7 +343,12 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         var err = MpvNative.Command(mpv, "loadfile", mediaArg, "replace");
         if (err < 0)
         {
+            loadInFlight = false;
             Fail($"libmpv could not start playback: {MpvNative.GetErrorString(err)}", null, VideoErrorCode.NetworkOrLoadFailed);
+        }
+        else
+        {
+            loadInFlight = true;
         }
     }
 
@@ -360,6 +375,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         playbackGeneration++;
         stopRequested = true;
         fileLoadedInMpv = false;
+        loadInFlight = false;
         activeEntryId = -1;
         MpvNative.Command(mpv, "stop");
         ClearSoftwareFrame();
@@ -811,6 +827,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                     if (source is not null && !stopRequested)
                     {
                         fileLoadedInMpv = true;
+                        loadInFlight = false;
                         RefreshDurationAndPosition();
                         if (state == VideoPlaybackState.Opening)
                             SetState(VideoPlaybackState.Playing);
@@ -867,6 +884,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (endData->Reason == MpvNative.MPV_END_FILE_REASON_ERROR)
         {
             fileLoadedInMpv = false;
+            loadInFlight = false;
             var (code, message) = ClassifyMpvError(endData->Error, lastErrorLog);
             Fail(message, null, code);
             return;
@@ -875,6 +893,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (endData->Reason == MpvNative.MPV_END_FILE_REASON_EOF && source is not null && state != VideoPlaybackState.Ended)
         {
             fileLoadedInMpv = false;
+            loadInFlight = false;
             if (duration is { } d)
                 SetPosition(d);
             SetState(VideoPlaybackState.Ended);
@@ -1014,6 +1033,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         stopRequested = true;
         pendingPlayAfterRendererInit = false;
         fileLoadedInMpv = false;
+        loadInFlight = false;
         openedForCurrentSource = false;
         activeEntryId = -1;
         lastErrorLog = null;
@@ -1163,7 +1183,9 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private void Fail(string message, Exception? exception, VideoErrorCode code = VideoErrorCode.Unknown)
     {
         playbackGeneration++;
+        pendingPlayAfterRendererInit = false;
         fileLoadedInMpv = false;
+        loadInFlight = false;
         SetState(VideoPlaybackState.Failed);
         Error?.Invoke(this, new VideoErrorEventArgs(message, exception, code));
     }
