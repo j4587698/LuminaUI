@@ -98,6 +98,7 @@ public class VideoPlayerControl : TemplatedControl
         AvaloniaProperty.Register<VideoPlayerControl, TimeSpan>(nameof(ControlsHideDelay), TimeSpan.FromSeconds(3));
 
     private readonly DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly DispatcherTimer singleClickTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private Panel? surface;
     private VideoView? videoView;
     private Button? centerPlayButton;
@@ -141,6 +142,7 @@ public class VideoPlayerControl : TemplatedControl
     public VideoPlayerControl()
     {
         hideTimer.Tick += OnHideTimerTick;
+        singleClickTimer.Tick += OnSingleClickTimerTick;
     }
 
     public IVideoPlayer? Player { get => GetValue(PlayerProperty); set => SetValue(PlayerProperty, value); }
@@ -260,6 +262,7 @@ public class VideoPlayerControl : TemplatedControl
         base.OnPropertyChanged(change);
         if (change.Property == PlayerProperty)
         {
+            singleClickTimer.Stop();
             if (change.OldValue is IVideoPlayer old)
             {
                 UnsubscribePlayer(old);
@@ -319,6 +322,7 @@ public class VideoPlayerControl : TemplatedControl
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         hideTimer.Stop();
+        singleClickTimer.Stop();
         LuminaLocalization.LanguageChanged -= OnLanguageChanged;
         if (AutoDisposePlayer)
         {
@@ -489,10 +493,18 @@ public class VideoPlayerControl : TemplatedControl
     private void OnPlayPauseClick(object? sender, RoutedEventArgs e) => TogglePlayPause();
     private void OnRewindClick(object? sender, RoutedEventArgs e) => SeekBy(TimeSpan.FromSeconds(-10));
     private void OnForwardClick(object? sender, RoutedEventArgs e) => SeekBy(TimeSpan.FromSeconds(10));
-    private void OnStopClick(object? sender, RoutedEventArgs e) => Execute(p => p.Stop());
+    private void OnStopClick(object? sender, RoutedEventArgs e)
+    {
+        singleClickTimer.Stop();
+        Execute(p => p.Stop());
+    }
     private void OnLoopClick(object? sender, RoutedEventArgs e) => Execute(p => p.IsLooping = !p.IsLooping);
     private void OnMuteClick(object? sender, RoutedEventArgs e) => Execute(p => p.IsMuted = !p.IsMuted);
-    private void OnFullScreenClick(object? sender, RoutedEventArgs e) => fullScreenRequested?.Invoke(this, EventArgs.Empty);
+    private void OnFullScreenClick(object? sender, RoutedEventArgs e)
+    {
+        singleClickTimer.Stop();
+        fullScreenRequested?.Invoke(this, EventArgs.Empty);
+    }
 
     private void OnSpeedClick(object? sender, RoutedEventArgs e)
     {
@@ -582,16 +594,38 @@ public class VideoPlayerControl : TemplatedControl
     {
         if (videoView is null || !e.GetCurrentPoint(videoView).Properties.IsLeftButtonPressed) return;
         Focus();
-        if (e.ClickCount == 2 && fullScreenRequested is not null)
+        if (e.ClickCount >= 2 && fullScreenRequested is not null)
         {
-            fullScreenRequested.Invoke(this, EventArgs.Empty);
+            singleClickTimer.Stop();
+            if (e.ClickCount == 2)
+                fullScreenRequested.Invoke(this, EventArgs.Empty);
             e.Handled = true;
         }
         else if (e.ClickCount == 1 && IsPlayerReady(Player))
         {
-            TogglePlayPause();
+            if (fullScreenRequested is not null)
+            {
+                var doubleTapTime = Application.Current?.PlatformSettings?.GetDoubleTapTime(e.Pointer.Type);
+                var delayMs = doubleTapTime is { TotalMilliseconds: > 0 } dt
+                    ? Math.Clamp(dt.TotalMilliseconds, 180, 350)
+                    : 250;
+                singleClickTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+                singleClickTimer.Stop();
+                singleClickTimer.Start();
+            }
+            else
+            {
+                TogglePlayPause();
+            }
             e.Handled = true;
         }
+    }
+
+    private void OnSingleClickTimerTick(object? sender, EventArgs e)
+    {
+        singleClickTimer.Stop();
+        if (IsPlayerReady(Player))
+            TogglePlayPause();
     }
 
     private void OnSurfaceSizeChanged(object? sender, SizeChangedEventArgs e) => ApplyResponsiveVisibility(e.NewSize);
@@ -730,8 +764,11 @@ public class VideoPlayerControl : TemplatedControl
         Error?.Invoke(this, e);
     }
 
-    private void TogglePlayPause() =>
+    private void TogglePlayPause()
+    {
+        singleClickTimer.Stop();
         Execute(p => { if (p.State == VideoPlaybackState.Playing) p.Pause(); else p.Play(); });
+    }
 
     private void SeekBy(TimeSpan delta)
     {
