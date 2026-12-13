@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFrameworks>net11.0;net11.0-windows10.0.19041.0;net11.0-android</TargetFrameworks>
+    <TargetFrameworks>net11.0;net11.0-windows10.0.19041.0;net11.0-android;net11.0-ios;net11.0-macos</TargetFrameworks>
     <SupportedOSPlatformVersion Condition="'$(TargetFramework)' == 'net11.0-android'">24</SupportedOSPlatformVersion>
     <PackageId>LuminaUI.Video</PackageId>
     <PackageReadmeFile>VIDEO-README.md</PackageReadmeFile>
@@ -18,11 +18,14 @@
                       Condition="'$(TargetFramework)' == 'net11.0-android'" />
     <ProjectReference Include="..\LuminaUI.Video.Linux\LuminaUI.Video.Linux.csproj"
                       Condition="'$(TargetFramework)' == 'net11.0'" />
+    <ProjectReference Include="..\LuminaUI.Video.Apple\LuminaUI.Video.Apple.csproj"
+                      Condition="'$(TargetFramework)' == 'net11.0-ios' Or '$(TargetFramework)' == 'net11.0-macos'" />
   </ItemGroup>
   <Target Name="AddPackagePlaceholder">
     <PropertyGroup>
       <_VideoPackageFramework>$(TargetFramework)</_VideoPackageFramework>
       <_VideoPackageFramework Condition="'$(TargetFramework)' == 'net11.0-android'">$(TargetFramework)$(TargetPlatformVersion)</_VideoPackageFramework>
+      <_VideoPackageFramework Condition="'$(TargetFramework)' == 'net11.0-ios' Or '$(TargetFramework)' == 'net11.0-macos'">$(TargetFramework)$(TargetPlatformVersion)</_VideoPackageFramework>
     </PropertyGroup>
     <ItemGroup>
       <TfmSpecificPackageFile Include="$(MSBuildProjectDirectory)\_._">

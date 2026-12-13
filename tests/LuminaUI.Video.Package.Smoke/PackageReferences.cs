@@ -10,6 +10,8 @@ public static class PackageReferences
     public static Type Backend => typeof(LuminaUI.Video.Windows.WindowsVideoPlayer);
 #elif ANDROID
     public static Type Backend => typeof(LuminaUI.Video.Android.AndroidVideoPlayer);
+#elif IOS || MACOS
+    public static Type Backend => typeof(LuminaUI.Video.Apple.AppleVideoPlayer);
 #else
     public static Type Backend => typeof(LuminaUI.Video.Linux.LinuxVideoPlayer);
 #endif

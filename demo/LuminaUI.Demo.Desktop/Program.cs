@@ -6,6 +6,8 @@ using LuminaUI.Diagnostics;
 using LuminaUI.Demo;
 #if WINDOWS
 using LuminaUI.Video.Windows;
+#elif MACOS
+using LuminaUI.Video.Apple;
 #else
 using LuminaUI.Video.Linux;
 #endif
@@ -23,6 +25,9 @@ internal static class Program
             DemoPlatformServices.CreateVideoPlayer = () => new WindowsVideoPlayer();
             DemoPlatformServices.GetVideoRenderingMode = player => ((WindowsVideoPlayer)player).RenderingMode;
         }
+#elif MACOS
+        DemoPlatformServices.CreateVideoPlayer = () => new AppleVideoPlayer();
+        DemoPlatformServices.GetVideoRenderingMode = player => ((AppleVideoPlayer)player).RenderingMode;
 #else
         if (OperatingSystem.IsLinux())
         {
