@@ -36,13 +36,14 @@ internal sealed class AppleVideoVisual : Control
     private Stretch stretch = Stretch.Uniform;
     private bool playbackActive;
     private bool frameLoopScheduled;
+    private int frameLoopGeneration;
     private bool stopped;
 
     public AppleVideoVisual(AppleVideoPlayer owner)
     {
         this.owner = owner;
         ClipToBounds = true;
-        state = new MetalRenderState(owner);
+        state = new MetalRenderState(this, owner);
     }
 
     public bool HasTopLevel => attachedTopLevel is not null;
@@ -87,6 +88,8 @@ internal sealed class AppleVideoVisual : Control
     {
         stopped = true;
         playbackActive = false;
+        frameLoopScheduled = false;
+        frameLoopGeneration++;
         state.Dispose();
     }
 
@@ -94,7 +97,7 @@ internal sealed class AppleVideoVisual : Control
     {
         base.OnAttachedToVisualTree(e);
         attachedTopLevel = TopLevel.GetTopLevel(this);
-        owner.OnVisualTopLevelChanged(attachedTopLevel is not null);
+        owner.OnVisualTopLevelChanged(this, attachedTopLevel is not null);
         if (playbackActive && !stopped)
             EnsureFrameLoop();
         InvalidateVisual();
@@ -103,8 +106,10 @@ internal sealed class AppleVideoVisual : Control
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         attachedTopLevel = null;
-        owner.OnVisualTopLevelChanged(false);
-        state.Dispose();
+        frameLoopScheduled = false;
+        frameLoopGeneration++;
+        owner.OnVisualTopLevelChanged(this, false);
+        state.ReleaseForDetach();
         base.OnDetachedFromVisualTree(e);
     }
 
@@ -120,11 +125,14 @@ internal sealed class AppleVideoVisual : Control
         if (frameLoopScheduled || !playbackActive || stopped || attachedTopLevel is null)
             return;
         frameLoopScheduled = true;
-        attachedTopLevel.RequestAnimationFrame(OnAnimationFrame);
+        int loopGen = frameLoopGeneration;
+        attachedTopLevel.RequestAnimationFrame(_ => OnAnimationFrame(loopGen));
     }
 
-    private void OnAnimationFrame(TimeSpan _)
+    private void OnAnimationFrame(int expectedGeneration)
     {
+        if (expectedGeneration != frameLoopGeneration)
+            return;
         frameLoopScheduled = false;
         if (!playbackActive || stopped || attachedTopLevel is null)
             return;
@@ -222,7 +230,7 @@ internal sealed class AppleVideoVisual : Control
         public void Dispose() { }
     }
 
-    private sealed class MetalRenderState(AppleVideoPlayer owner) : IDisposable
+    private sealed class MetalRenderState(AppleVideoVisual host, AppleVideoPlayer owner) : IDisposable
     {
         [DllImport("/System/Library/Frameworks/CoreVideo.framework/CoreVideo")]
         private static extern int CVMetalTextureCacheCreate(
@@ -803,14 +811,14 @@ internal sealed class AppleVideoVisual : Control
         {
             if (reportedMode == mode) return;
             reportedMode = mode;
-            Dispatcher.UIThread.Post(() => owner.OnMetalModeActive(mode));
+            Dispatcher.UIThread.Post(() => owner.OnMetalModeActive(host, mode));
         }
 
         private void TriggerNv12Fallback()
         {
             if (nv12FallbackTriggered) return;
             nv12FallbackTriggered = true;
-            Dispatcher.UIThread.Post(owner.OnNv12Unsupported);
+            Dispatcher.UIThread.Post(() => owner.OnNv12Unsupported(host));
         }
 
         private void TriggerFallback(string reason)
@@ -824,7 +832,7 @@ internal sealed class AppleVideoVisual : Control
                 pendingBuffer = null;
             }
             dropped?.Dispose();
-            Dispatcher.UIThread.Post(() => owner.OnMetalFallback(reason));
+            Dispatcher.UIThread.Post(() => owner.OnMetalFallback(host, reason));
         }
 
         private void ReleaseGpuResourcesLocked()
@@ -850,9 +858,8 @@ internal sealed class AppleVideoVisual : Control
             drawPaint = null;
         }
 
-        public void Dispose()
+        public void ReleaseForDetach()
         {
-            disposed = true;
             CVPixelBuffer? dropped;
             lock (handoffSync)
             {
@@ -865,6 +872,12 @@ internal sealed class AppleVideoVisual : Control
             {
                 ReleaseGpuResourcesLocked();
             }
+        }
+
+        public void Dispose()
+        {
+            disposed = true;
+            ReleaseForDetach();
         }
     }
 }

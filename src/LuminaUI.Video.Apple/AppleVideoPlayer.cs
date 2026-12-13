@@ -315,33 +315,33 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
     }
 
-    internal void OnVisualTopLevelChanged(bool attached)
+    internal void OnVisualTopLevelChanged(AppleVideoVisual sender, bool attached)
     {
-        if (disposed) return;
+        if (disposed || !ReferenceEquals(visual, sender)) return;
         hasTopLevel = attached;
         UpdateLoops();
         if (attached)
             RequestFrameNotification();
     }
 
-    internal void OnMetalModeActive(string mode)
+    internal void OnMetalModeActive(AppleVideoVisual sender, string mode)
     {
-        if (disposed || visual is null || forceCpu || metalUnavailable) return;
+        if (disposed || !ReferenceEquals(visual, sender) || forceCpu || metalUnavailable) return;
         ClearBitmap();
         SetRenderingMode(mode);
     }
 
-    internal void OnNv12Unsupported()
+    internal void OnNv12Unsupported(AppleVideoVisual sender)
     {
-        if (disposed || nv12Unsupported || forceCpu || metalUnavailable) return;
+        if (disposed || !ReferenceEquals(visual, sender) || nv12Unsupported || forceCpu || metalUnavailable) return;
         nv12Unsupported = true;
         SwitchOutputMode(OutputMode.MetalBgra);
         PullFrame(useHostTime: false);
     }
 
-    internal void OnMetalFallback(string reason)
+    internal void OnMetalFallback(AppleVideoVisual sender, string reason)
     {
-        if (disposed || metalUnavailable) return;
+        if (disposed || !ReferenceEquals(visual, sender) || metalUnavailable) return;
         metalUnavailable = true;
         SwitchOutputMode(OutputMode.CpuBgra);
         SetRenderingMode($"CPU fallback: {reason}");
