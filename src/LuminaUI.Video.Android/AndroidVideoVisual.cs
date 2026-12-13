@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using Android.Graphics;
 using Android.Opengl;
 using Android.Views;
@@ -9,6 +10,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.OpenGL;
 using Avalonia.OpenGL.Controls;
 using Avalonia.Platform;
+using Avalonia.Rendering.Composition;
 using Avalonia.Rendering.SceneGraph;
 using Avalonia.Skia;
 using Avalonia.Threading;
@@ -118,6 +120,7 @@ internal sealed class AndroidVideoVisual : Control
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        directState.SetCompositor(ElementComposition.GetElementVisual(this)?.Compositor);
         attachedTopLevel = TopLevel.GetTopLevel(this);
         if (attachedTopLevel is not null)
         {
@@ -247,11 +250,14 @@ internal sealed class AndroidVideoVisual : Control
 
     private sealed class DirectOesState(AndroidVideoVisual host, AndroidVideoPlayer owner)
     {
-        private static readonly ConcurrentQueue<(int TextureId, long EglContextHandle)> PendingDeleteTextures = new();
+        private static readonly ConcurrentDictionary<long, ConcurrentQueue<int>> PendingDeleteByContext = new();
+        private static readonly ConditionalWeakTable<Compositor, CompositionCustomVisual> CleanupDispatchers = new();
+        private static readonly object CleanupMessage = new();
 
         private readonly AndroidVideoVisual host = host;
         private readonly object sync = new();
         private readonly float[] transform = new float[16];
+        private Compositor? compositor;
         private SurfaceTexture? texture;
         private Surface? surface;
         private DirectFrameListener? listener;
@@ -261,6 +267,12 @@ internal sealed class AndroidVideoVisual : Control
         private bool initialized, hasFrame, failedOrFallback;
         private int videoWidth, videoHeight;
         private float pixelRatio = 1;
+
+        public void SetCompositor(Compositor? targetCompositor)
+        {
+            if (targetCompositor is not null)
+                compositor = targetCompositor;
+        }
 
         public void SetVideoSize(int width, int height, float ratio)
         {
@@ -290,6 +302,7 @@ internal sealed class AndroidVideoVisual : Control
             DirectFrameListener? oldListener;
             int oldTextureId;
             long oldContextHandle;
+            Compositor? targetCompositor;
             lock (sync)
             {
                 oldSurface = surface;
@@ -297,6 +310,7 @@ internal sealed class AndroidVideoVisual : Control
                 oldListener = listener;
                 oldTextureId = textureId;
                 oldContextHandle = ownerGlContextHandle;
+                targetCompositor = compositor;
                 surface = null;
                 texture = null;
                 listener = null;
@@ -317,43 +331,42 @@ internal sealed class AndroidVideoVisual : Control
                     oldTexture?.Dispose();
                     oldListener?.Dispose();
                     if (oldTextureId != 0 && oldContextHandle != 0)
-                        PendingDeleteTextures.Enqueue((oldTextureId, oldContextHandle));
+                        EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, targetCompositor);
                 });
             }
             else if (oldTextureId != 0 && oldContextHandle != 0)
             {
-                PendingDeleteTextures.Enqueue((oldTextureId, oldContextHandle));
+                DispatchToUi(() => EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, targetCompositor));
             }
+        }
+
+        private static void EnqueueAndScheduleGlDelete(int textureId, long contextHandle, Compositor? targetCompositor)
+        {
+            var queue = PendingDeleteByContext.GetOrAdd(contextHandle, _ => new ConcurrentQueue<int>());
+            queue.Enqueue(textureId);
+
+            // Deterministically dispatch GL texture deletion on the Avalonia compositor render thread,
+            // even when this is the last video visual being detached/disposed.
+            var comp = targetCompositor ?? Compositor.TryGetDefaultCompositor();
+            if (comp is null) return;
+            var dispatcher = CleanupDispatchers.GetValue(comp, c => c.CreateCustomVisual(new GlCleanupHandler()));
+            dispatcher.SendHandlerMessage(CleanupMessage);
+            _ = comp.RequestCommitAsync();
         }
 
         internal static void DrainPendingDeleteTextures(GRContext? grContext)
         {
-            if (PendingDeleteTextures.IsEmpty) return;
+            if (PendingDeleteByContext.IsEmpty) return;
             var currentCtx = GetCurrentEglContextHandle();
             if (currentCtx == 0) return;
+            if (!PendingDeleteByContext.TryGetValue(currentCtx, out var queue)) return;
 
             List<int>? toDelete = null;
-            List<(int TextureId, long EglContextHandle)>? keep = null;
-            int count = PendingDeleteTextures.Count;
-            for (int i = 0; i < count && PendingDeleteTextures.TryDequeue(out var entry); i++)
+            while (queue.TryDequeue(out var texId))
             {
-                if (entry.TextureId == 0) continue;
-                if (entry.EglContextHandle == currentCtx)
-                {
-                    toDelete ??= new List<int>();
-                    toDelete.Add(entry.TextureId);
-                }
-                else
-                {
-                    keep ??= new List<(int, long)>();
-                    if (keep.Count < 32) keep.Add(entry);
-                }
-            }
-
-            if (keep is not null)
-            {
-                foreach (var entry in keep)
-                    PendingDeleteTextures.Enqueue(entry);
+                if (texId == 0) continue;
+                toDelete ??= new List<int>();
+                toDelete.Add(texId);
             }
 
             if (toDelete is { Count: > 0 })
@@ -368,6 +381,37 @@ internal sealed class AndroidVideoVisual : Control
             var ctx = EGL14.EglGetCurrentContext();
             if (ctx is null || ctx.Equals(EGL14.EglNoContext)) return 0;
             return ctx.NativeHandle;
+        }
+
+        private sealed class GlCleanupHandler : CompositionCustomVisualHandler
+        {
+            public override void OnMessage(object message)
+            {
+                if (!ReferenceEquals(message, CleanupMessage)) return;
+                if (PendingDeleteByContext.IsEmpty) return;
+
+                try
+                {
+                    if (GetCurrentEglContextHandle() != 0)
+                    {
+                        DrainPendingDeleteTextures(null);
+                        return;
+                    }
+
+                    var graphics = AvaloniaLocator.Current.GetService<IPlatformGraphics>();
+                    var sharedContext = graphics?.GetSharedContext();
+                    if (sharedContext is null) return;
+
+                    using (sharedContext.EnsureCurrent())
+                    {
+                        DrainPendingDeleteTextures(null);
+                    }
+                }
+                catch
+                {
+                    // Context may have already been destroyed; textures are automatically reclaimed with it.
+                }
+            }
         }
 
         public void RenderToSkia(ImmediateDrawingContext context, Avalonia.Rect bounds, Stretch stretch)
