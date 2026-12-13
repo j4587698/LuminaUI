@@ -293,6 +293,40 @@ public sealed class LuminaWindowTests
             window.TransparencyLevelHint);
     }
 
+    [AvaloniaFact]
+    public void ApplyWindowChromeDefaultsFalse_UpdatesDefaultBackgroundAcrossThemeChanges()
+    {
+        var window = new LuminaWindow
+        {
+            ApplyWindowChromeDefaults = false,
+            RequestedThemeVariant = ThemeVariant.Light
+        };
+        window.Show();
+        try
+        {
+            var lightBrush = Assert.IsAssignableFrom<IBrush>(window.FindResource(ThemeVariant.Light, "LuminaBackgroundBrush"));
+            var darkBrush = Assert.IsAssignableFrom<IBrush>(window.FindResource(ThemeVariant.Dark, "LuminaBackgroundBrush"));
+            Assert.NotSame(lightBrush, darkBrush);
+            Assert.Same(lightBrush, window.Background);
+
+            window.RequestedThemeVariant = ThemeVariant.Dark;
+            Assert.Same(darkBrush, window.Background);
+
+            window.RequestedThemeVariant = ThemeVariant.Light;
+            Assert.Same(lightBrush, window.Background);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void EffectiveWindowBackgroundProperty_IsReadOnly()
+    {
+        Assert.True(LuminaWindow.EffectiveWindowBackgroundProperty.IsReadOnly);
+    }
+
     private sealed class SimpleBrushObservable(IBrush? initial) : IObservable<IBrush?>
     {
         private readonly List<IObserver<IBrush?>> _observers = new();

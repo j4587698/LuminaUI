@@ -95,7 +95,10 @@ public class LuminaWindow : Window
 
     public static readonly StyledProperty<IBrush?> GlassContentBackgroundProperty = AvaloniaProperty.Register<LuminaWindow, IBrush?>(nameof(GlassContentBackground));
 
-    public static readonly StyledProperty<IBrush?> EffectiveWindowBackgroundProperty = AvaloniaProperty.Register<LuminaWindow, IBrush?>(nameof(EffectiveWindowBackground));
+    public static readonly DirectProperty<LuminaWindow, IBrush?> EffectiveWindowBackgroundProperty =
+        AvaloniaProperty.RegisterDirect<LuminaWindow, IBrush?>(nameof(EffectiveWindowBackground), o => o.EffectiveWindowBackground);
+
+    private IBrush? _effectiveWindowBackground;
 
     public LuminaTitleBar TitleBar => _titleBar;
 
@@ -259,8 +262,8 @@ public class LuminaWindow : Window
 
     public IBrush? EffectiveWindowBackground
     {
-        get => GetValue(EffectiveWindowBackgroundProperty);
-        private set => SetValue(EffectiveWindowBackgroundProperty, value);
+        get => _effectiveWindowBackground;
+        private set => SetAndRaise(EffectiveWindowBackgroundProperty, ref _effectiveWindowBackground, value);
     }
 
     public LuminaWindow()
@@ -524,9 +527,17 @@ public class LuminaWindow : Window
             IBrush? opaqueBackground = ContentBackground ?? FindBrush("LuminaBackgroundBrush");
             IBrush? glassBackground = GlassContentBackground ?? FindBrush("LuminaWindowGlassBackgroundBrush");
             _rootSurface.Background = glassEnabled ? glassBackground : opaqueBackground;
-            if (ApplyWindowChromeDefaults && (!UseWindowGlass || WindowChromeMode == LuminaWindowChromeMode.Platform))
+            if (!ApplyWindowChromeDefaults)
+            {
+                ClearDefaultBackground();
+            }
+            else if (!UseWindowGlass || WindowChromeMode == LuminaWindowChromeMode.Platform)
             {
                 ApplyDefaultBackground(opaqueBackground ?? Brushes.Transparent);
+            }
+            else
+            {
+                ApplyDefaultBackground(Brushes.Transparent);
             }
             LuminaTitleBar titleBar = _titleBar;
             object background;
