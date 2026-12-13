@@ -157,6 +157,55 @@ public sealed class LuminaWindowTests
     }
 
     [AvaloniaFact]
+    public void WindowDialogInheritsLuminaWindowThemeAndRespectsGlassAndStyleBackground()
+    {
+        var dialog = new LuminaWindowDialog();
+        dialog.Show();
+        try
+        {
+            Assert.False(dialog.UseWindowGlass);
+            Assert.NotNull(dialog.Background);
+            Assert.NotEqual(Brushes.Transparent, dialog.Background);
+
+            dialog.UseWindowGlass = true;
+            Assert.Equal(Brushes.Transparent, dialog.Background);
+            Assert.Equal(
+                new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent },
+                dialog.TransparencyLevelHint);
+
+            dialog.UseWindowGlass = false;
+            Assert.NotNull(dialog.Background);
+            Assert.NotEqual(Brushes.Transparent, dialog.Background);
+        }
+        finally
+        {
+            dialog.Close();
+        }
+
+        var styleBrush = new SolidColorBrush(Colors.CadetBlue);
+        var style = new Style(x => x.OfType<LuminaWindowDialog>())
+        {
+            Setters = { new Setter(Window.BackgroundProperty, styleBrush) }
+        };
+        var appStyles = Application.Current!.Styles;
+        appStyles.Add(style);
+        var styledDialog = new LuminaWindowDialog();
+        try
+        {
+            styledDialog.Show();
+            Assert.Same(styleBrush, styledDialog.Background);
+
+            styledDialog.UseWindowGlass = true;
+            Assert.Same(styleBrush, styledDialog.Background);
+        }
+        finally
+        {
+            styledDialog.Close();
+            appStyles.Remove(style);
+        }
+    }
+
+    [AvaloniaFact]
     public void BoundBackgroundSurvivesMaterialUpdatesAndReceivesNewValues()
     {
         var initialBrush = new SolidColorBrush(Colors.MediumSeaGreen);

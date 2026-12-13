@@ -97,6 +97,10 @@
         <Setter Property="Background" Value="{Binding EffectiveWindowBackground, RelativeSource={RelativeSource Self}}" />
     </ControlTheme>
 
+    <ControlTheme x:Key="{x:Type lumina:LuminaWindowDialog}"
+                  TargetType="lumina:LuminaWindowDialog"
+                  BasedOn="{StaticResource {x:Type lumina:LuminaWindow}}" />
+
     <ControlTheme x:Key="{x:Type chrome:WindowDrawnDecorations}" TargetType="chrome:WindowDrawnDecorations" BasedOn="{StaticResource {x:Type chrome:WindowDrawnDecorations}}">
         <Setter Property="DefaultTitleBarHeight" Value="{DynamicResource LuminaWindowDrawnDecorationsTitleBarHeight}" />
         <Setter Property="DefaultFrameThickness" Value="{DynamicResource LuminaWindowDrawnDecorationsFrameThickness}" />
