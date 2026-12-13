@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Avalonia.Platform;
 using LuminaUI.Video.Android;
 using Xunit;
@@ -477,5 +478,200 @@ public sealed class AndroidGlCleanupCoordinatorTests
         Assert.Equal(0, coordinator.PendingCount);
         Assert.Equal([801, 802, 803], deletedTextures);
         Assert.All(items, i => Assert.True(i.IsNativeReleased && i.IsGlDeleted));
+    }
+
+    [Fact]
+    public async Task RetryLoop_StrictlyHonorsMaxBackgroundRetries_WhenGpuFinishKeepsFailing()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        long currentCtx = 0;
+        int finishAttempts = 0;
+        var ctx = new FakeGraphicsContext(bound => Volatile.Write(ref currentCtx, bound ? 0x900 : 0));
+
+        var coordinator = new AndroidGlCleanupCoordinator(
+            () => Volatile.Read(ref currentCtx),
+            () =>
+            {
+                Interlocked.Increment(ref finishAttempts);
+                throw new InvalidOperationException("Persistent glFinish failure");
+            },
+            _ => { },
+            (_, _) => { },
+            retryDelays: [TimeSpan.FromMilliseconds(5)],
+            maxBackgroundRetries: 2,
+            contextWatchInterval: TimeSpan.FromSeconds(10));
+
+        var item = new FakeCleanupItem(901, 0x900, ctx);
+        var (seq, _) = coordinator.Enqueue(item);
+
+        // 1 initial background drain + at most 2 background retries = 3 total attempts.
+        coordinator.DispatchBackgroundDrain(0x900, seq);
+        await Task.Delay(150, ct);
+
+        Assert.Equal(3, Volatile.Read(ref finishAttempts));
+        Assert.Equal(1, coordinator.PendingCount);
+        Assert.False(item.IsNativeReleased);
+        Assert.False(item.IsGlDeleted);
+
+        // Clean up the watcher by disposing the fake context.
+        ctx.Dispose();
+        coordinator.PruneDeadContexts();
+    }
+
+    [Fact]
+    public async Task AfterRetriesExhausted_DisposalWatcherCleansUpWhenContextIsLaterDisposedWithoutNewRenders()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        long currentCtx = 0;
+        var ctx = new FakeGraphicsContext(bound => Volatile.Write(ref currentCtx, bound ? 0xA00 : 0))
+        {
+            EnsureCurrentFailuresRemaining = 100,
+        };
+
+        var coordinator = new AndroidGlCleanupCoordinator(
+            () => Volatile.Read(ref currentCtx),
+            () => { },
+            _ => { },
+            (_, _) => { },
+            retryDelays: [TimeSpan.FromMilliseconds(5)],
+            maxBackgroundRetries: 2,
+            contextWatchInterval: TimeSpan.FromMilliseconds(15));
+
+        var item = new FakeCleanupItem(1001, 0xA00, ctx);
+        var (seq, _) = coordinator.Enqueue(item);
+
+        coordinator.DispatchBackgroundDrain(0xA00, seq);
+        await Task.Delay(80, ct);
+
+        // Active EnsureCurrent retries must have stopped at 1 initial + 2 retries = 3.
+        Assert.Equal(3, ctx.EnsureCurrentCalls);
+        Assert.Equal(1, coordinator.PendingCount);
+        Assert.False(item.IsNativeReleased);
+
+        // Now dispose the EGL context with NO further renders or enqueue calls.
+        ctx.Dispose();
+
+        for (int i = 0; i < 100 && coordinator.PendingCount > 0; i++)
+            await Task.Delay(10, ct);
+
+        Assert.Equal(0, coordinator.PendingCount);
+        Assert.True(item.IsNativeReleased);
+        Assert.True(item.IsGlDeleted);
+        Assert.Equal(3, ctx.EnsureCurrentCalls);
+    }
+
+    [Fact]
+    public async Task DestroyedContext_WithFailingNativeRelease_RetainsTaskAndRetriesUntilNativeReleaseSucceeds()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ctx = new FakeGraphicsContext(_ => { })
+        {
+            IsLostValue = true,
+        };
+        var deletedTextures = new List<int>();
+        var errors = new ConcurrentBag<string>();
+
+        var coordinator = new AndroidGlCleanupCoordinator(
+            () => 0,
+            () => { },
+            ids => deletedTextures.AddRange(ids),
+            (msg, _) => errors.Add(msg),
+            retryDelays: [TimeSpan.FromMilliseconds(10)],
+            maxBackgroundRetries: 3);
+
+        var item = new FakeCleanupItem(1101, 0xB00, ctx)
+        {
+            Step1FailCount = 1,
+        };
+
+        // Enqueue against an already-lost context when native release fails once.
+        var (_, immediateOutcome) = coordinator.Enqueue(item);
+
+        Assert.Equal(GlCleanupOutcome.Retryable, immediateOutcome);
+        Assert.True(item.IsGlDeleted);
+        Assert.Empty(deletedTextures);
+        Assert.NotEmpty(errors);
+
+        // Native-only retry loop completes the remaining native release step.
+        for (int i = 0; i < 100 && coordinator.PendingCount > 0; i++)
+            await Task.Delay(10, ct);
+
+        Assert.Equal(0, coordinator.PendingCount);
+        Assert.True(item.IsNativeReleased);
+        Assert.Equal(2, item.Step1Attempts);
+        Assert.Equal(1, item.Step2Attempts);
+    }
+
+    [Fact]
+    public void AfterGlDeleteException_DoesNotCauseDuplicateGlDeleteTextures()
+    {
+        long currentCtx = 0xC00;
+        var deletedTextures = new List<int>();
+        var errors = new List<string>();
+        var ctx = new FakeGraphicsContext(_ => { });
+
+        var coordinator = new AndroidGlCleanupCoordinator(
+            () => currentCtx,
+            () => { },
+            ids => deletedTextures.AddRange(ids),
+            (msg, _) => errors.Add(msg),
+            maxBackgroundRetries: 0);
+
+        var item = new FakeCleanupItem(1201, 0xC00, ctx);
+        coordinator.Enqueue(item);
+
+        var outcome = coordinator.DrainCurrentContext(
+            afterGlDelete: () => throw new InvalidOperationException("Simulated ResetContext failure"));
+
+        Assert.Equal(GlCleanupOutcome.Succeeded, outcome);
+        Assert.Equal(0, coordinator.PendingCount);
+        Assert.True(item.IsNativeReleased);
+        Assert.True(item.IsGlDeleted);
+        Assert.Equal([1201], deletedTextures);
+        Assert.Single(errors);
+
+        // A subsequent drain must never delete texture ID 1201 a second time.
+        Assert.Equal(GlCleanupOutcome.Succeeded, coordinator.DrainCurrentContext());
+        Assert.Equal([1201], deletedTextures);
+    }
+
+    [Fact]
+    public void DefaultLogger_EmitsTraceErrorInBothDebugAndReleaseBuilds()
+    {
+        var messages = new ConcurrentBag<string>();
+        using var listener = new CapturingTraceListener(messages);
+        Trace.Listeners.Add(listener);
+        try
+        {
+            var coordinator = new AndroidGlCleanupCoordinator(
+                () => 0,
+                () => { },
+                _ => { },
+                logError: null,
+                maxBackgroundRetries: 0);
+
+            coordinator.ReportError("Release visibility check", new InvalidOperationException("boom"));
+        }
+        finally
+        {
+            Trace.Listeners.Remove(listener);
+        }
+
+        Assert.Contains(messages, m => m.Contains("Release visibility check", StringComparison.Ordinal) && m.Contains("boom", StringComparison.Ordinal));
+    }
+
+    private sealed class CapturingTraceListener(ConcurrentBag<string> messages) : TraceListener
+    {
+        public override void Write(string? message)
+        {
+            if (message is not null)
+                messages.Add(message);
+        }
+
+        public override void WriteLine(string? message)
+        {
+            if (message is not null)
+                messages.Add(message);
+        }
     }
 }

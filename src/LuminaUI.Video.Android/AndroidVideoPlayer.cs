@@ -204,7 +204,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     {
         Verify();
         if (visualGate.CurrentVisual is not null) throw new InvalidOperationException("The player already has a video visual.");
-        surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        ResetSurfaceInitializationState();
         var created = new AndroidVideoVisual(this);
         var visualGen = visualGate.Attach(created);
         created.BindVisualGeneration(visualGen);
@@ -224,7 +224,18 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (oldVisual is null) return;
         oldVisual.Stop();
         player.ClearVideoSurface();
+        ResetSurfaceInitializationState();
         UpdateTimerState();
+    }
+
+    private void ResetSurfaceInitializationState()
+    {
+        surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        if (renderingMode != "OpenGL ES (initializing)")
+        {
+            renderingMode = "OpenGL ES (initializing)";
+            Notify(nameof(RenderingMode));
+        }
     }
 
     internal void SetSurface(AndroidVideoVisual sender, int senderVisualGeneration, Surface? surface, string? mode = null)
@@ -239,9 +250,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
         else
         {
-            renderingMode = "OpenGL ES (initializing)";
-            surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
-            Notify(nameof(RenderingMode));
+            ResetSurfaceInitializationState();
         }
         UpdateTimerState();
     }

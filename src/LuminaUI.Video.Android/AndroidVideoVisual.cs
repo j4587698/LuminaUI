@@ -264,7 +264,15 @@ internal sealed class AndroidVideoVisual : Control
         private static readonly AndroidGlCleanupCoordinator CleanupCoordinator = new(
             GetCurrentEglContextHandle,
             () => GLES20.GlFinish(),
-            ids => GLES20.GlDeleteTextures(ids.Length, ids, 0));
+            ids => GLES20.GlDeleteTextures(ids.Length, ids, 0),
+            LogCleanupError);
+
+        private static void LogCleanupError(string message, Exception? exception)
+        {
+            var formatted = exception is null ? message : $"{message}: {exception}";
+            global::Android.Util.Log.Error("LuminaUI.Video.Android", formatted);
+            System.Diagnostics.Trace.TraceError($"[LuminaUI.Video.Android] {formatted}");
+        }
         private static readonly ConditionalWeakTable<Compositor, CompositionCustomVisual> CleanupDispatchers = new();
 
         private sealed class CleanupRequest(long contextHandle, WeakReference<IPlatformGraphicsContext?> graphicsContext)
@@ -876,15 +884,28 @@ internal sealed class AndroidVideoVisual : Control
                     }
 
                     res.TryReleaseNativeObjects(CleanupCoordinator.ReportError);
+                    bool inlineGlDeleted = false;
                     try
                     {
                         GLES20.GlDeleteTextures(1, [res.TextureId], 0);
-                        grContext.ResetContext();
                         res.MarkGlDeleted();
+                        inlineGlDeleted = true;
                     }
                     catch (Exception ex)
                     {
                         CleanupCoordinator.ReportError("Inline GL texture deletion failed during Android OES release", ex);
+                    }
+
+                    if (inlineGlDeleted)
+                    {
+                        try
+                        {
+                            grContext.ResetContext();
+                        }
+                        catch (Exception ex)
+                        {
+                            CleanupCoordinator.ReportError("Inline Skia ResetContext failed after Android OES texture deletion", ex);
+                        }
                     }
                 });
             }

@@ -93,17 +93,24 @@ internal sealed class AndroidGlCleanupCoordinator
         TimeSpan.FromMilliseconds(2000),
     ];
 
+    private static readonly TimeSpan DefaultContextWatchInterval = TimeSpan.FromSeconds(5);
+
     private readonly object sync = new();
     private readonly Dictionary<long, List<IAndroidGlCleanupItem>> pendingByContext = new();
+    private readonly List<IAndroidGlCleanupItem> pendingNativeOnlyItems = new();
     private readonly HashSet<long> activeRetryContexts = new();
-    private readonly HashSet<long> retriggerRetryContexts = new();
+    private readonly HashSet<long> activeWatchContexts = new();
+    private readonly Dictionary<long, long> latestSequenceByContext = new();
     private readonly Func<long> getCurrentEglContextHandle;
     private readonly Action finishCurrentEglContext;
     private readonly Action<int[]> deleteGlTextures;
     private readonly Action<string, Exception?> logError;
     private readonly TimeSpan[] retryDelays;
+    private readonly TimeSpan contextWatchInterval;
     private readonly int maxBackgroundRetries;
 
+    private bool nativeRetryActive;
+    private bool nativeRetryRetrigger;
     private int pendingCount;
     private long nextSequence;
 
@@ -113,7 +120,8 @@ internal sealed class AndroidGlCleanupCoordinator
         Action<int[]> deleteGlTextures,
         Action<string, Exception?>? logError = null,
         TimeSpan[]? retryDelays = null,
-        int maxBackgroundRetries = 6)
+        int maxBackgroundRetries = 6,
+        TimeSpan? contextWatchInterval = null)
     {
         this.getCurrentEglContextHandle = getCurrentEglContextHandle ?? throw new ArgumentNullException(nameof(getCurrentEglContextHandle));
         this.finishCurrentEglContext = finishCurrentEglContext ?? throw new ArgumentNullException(nameof(finishCurrentEglContext));
@@ -121,6 +129,7 @@ internal sealed class AndroidGlCleanupCoordinator
         this.logError = logError ?? DefaultLogError;
         this.retryDelays = retryDelays is { Length: > 0 } ? retryDelays : DefaultRetryDelays;
         this.maxBackgroundRetries = Math.Max(0, maxBackgroundRetries);
+        this.contextWatchInterval = contextWatchInterval ?? DefaultContextWatchInterval;
     }
 
     public int PendingCount => Volatile.Read(ref pendingCount);
@@ -158,22 +167,21 @@ internal sealed class AndroidGlCleanupCoordinator
         if (state == EglContextProbeState.Destroyed)
         {
             RemoveContextAsDestroyed(contextHandle);
-            item.TryReleaseNativeObjects(ReportError);
-            item.MarkGlDeleted();
-            return (0, GlCleanupOutcome.ContextDestroyed);
+            var outcome = FinalizeDestroyedBatch([item], scheduleNativeRetry: true);
+            return (0, outcome);
         }
 
         if (item.TextureId == 0 || contextHandle == 0)
         {
-            item.TryReleaseNativeObjects(ReportError);
-            item.MarkGlDeleted();
-            return (0, GlCleanupOutcome.Succeeded);
+            var outcome = FinalizeDestroyedBatch([item], scheduleNativeRetry: true);
+            return (0, outcome == GlCleanupOutcome.ContextDestroyed ? GlCleanupOutcome.Succeeded : outcome);
         }
 
         lock (sync)
         {
             long seq = ++nextSequence;
             item.PendingSequence = seq;
+            latestSequenceByContext[contextHandle] = seq;
             if (!pendingByContext.TryGetValue(contextHandle, out var list))
             {
                 list = new List<IAndroidGlCleanupItem>();
@@ -213,6 +221,8 @@ internal sealed class AndroidGlCleanupCoordinator
     public void PruneDeadContexts()
     {
         if (Volatile.Read(ref pendingCount) == 0) return;
+
+        DrainPendingNativeReleasesCore(scheduleRetryOnFailure: false);
 
         List<(long ContextHandle, List<(bool HasTracked, IPlatformGraphicsContext? Context)> Probes)>? snapshot = null;
         lock (sync)
@@ -256,6 +266,12 @@ internal sealed class AndroidGlCleanupCoordinator
     }
 
     public GlCleanupOutcome DrainCurrentContext(Action? customFinishGpu = null, Action? afterGlDelete = null)
+        => DrainCurrentContextCore(customFinishGpu, afterGlDelete, scheduleRetryOnFailure: true);
+
+    private GlCleanupOutcome DrainCurrentContextCore(
+        Action? customFinishGpu,
+        Action? afterGlDelete,
+        bool scheduleRetryOnFailure)
     {
         if (Volatile.Read(ref pendingCount) == 0) return GlCleanupOutcome.Succeeded;
         PruneDeadContexts();
@@ -284,13 +300,11 @@ internal sealed class AndroidGlCleanupCoordinator
         {
             ReportError($"GPU synchronization failed on EGL context 0x{currentCtx:X}", ex);
             if (IsBatchContextDestroyed(claimed))
-            {
-                ReleaseBatchAsDestroyed(claimed);
-                return GlCleanupOutcome.ContextDestroyed;
-            }
+                return FinalizeDestroyedBatch(claimed, scheduleNativeRetry: scheduleRetryOnFailure);
 
             ReenqueueItems(currentCtx, claimed);
-            ScheduleBackgroundRetry(currentCtx);
+            if (scheduleRetryOnFailure)
+                ScheduleBackgroundRetry(currentCtx);
             return GlCleanupOutcome.Retryable;
         }
 
@@ -311,12 +325,14 @@ internal sealed class AndroidGlCleanupCoordinator
         }
 
         // Phase 3: Delete GL textures on the owning EGL context.
+        // Mark GL deleted immediately after deleteGlTextures succeeds so a ResetContext failure can never cause double deletion.
         if (glTextureIds.Count > 0)
         {
+            bool glDeleted = false;
             try
             {
                 deleteGlTextures(glTextureIds.ToArray());
-                afterGlDelete?.Invoke();
+                glDeleted = true;
                 for (int i = 0; i < glDeleteItems.Count; i++)
                     glDeleteItems[i].MarkGlDeleted();
             }
@@ -329,41 +345,67 @@ internal sealed class AndroidGlCleanupCoordinator
                         glDeleteItems[i].MarkGlDeleted();
                 }
             }
-        }
 
-        // Re-enqueue any items that still have unfinished native release or GL deletion.
-        List<IAndroidGlCleanupItem>? remaining = null;
-        for (int i = 0; i < claimed.Count; i++)
-        {
-            var item = claimed[i];
-            if (!item.IsNativeReleased || (item.TextureId != 0 && !item.IsGlDeleted))
+            if (glDeleted && afterGlDelete is not null)
             {
-                remaining ??= new List<IAndroidGlCleanupItem>();
-                remaining.Add(item);
+                try
+                {
+                    afterGlDelete();
+                }
+                catch (Exception ex)
+                {
+                    ReportError($"Post-delete GL context reset failed on EGL context 0x{currentCtx:X}", ex);
+                }
             }
         }
 
-        if (remaining is null)
-            return GlCleanupOutcome.Succeeded;
-
-        if (IsBatchContextDestroyed(remaining))
+        // Separate remaining items: those still needing GL delete vs those that only have unfinished native release.
+        List<IAndroidGlCleanupItem>? remainingGl = null;
+        List<IAndroidGlCleanupItem>? remainingNativeOnly = null;
+        for (int i = 0; i < claimed.Count; i++)
         {
-            ReleaseBatchAsDestroyed(remaining);
-            return GlCleanupOutcome.ContextDestroyed;
+            var item = claimed[i];
+            bool needsGl = item.TextureId != 0 && !item.IsGlDeleted;
+            if (needsGl)
+            {
+                remainingGl ??= new List<IAndroidGlCleanupItem>();
+                remainingGl.Add(item);
+            }
+            else if (!item.IsNativeReleased)
+            {
+                remainingNativeOnly ??= new List<IAndroidGlCleanupItem>();
+                remainingNativeOnly.Add(item);
+            }
         }
 
-        ReenqueueItems(currentCtx, remaining);
-        ScheduleBackgroundRetry(currentCtx);
+        if (remainingNativeOnly is not null)
+            EnqueueNativeOnlyRetry(remainingNativeOnly, scheduleNativeRetry: scheduleRetryOnFailure);
+
+        if (remainingGl is null)
+            return remainingNativeOnly is null ? GlCleanupOutcome.Succeeded : GlCleanupOutcome.Retryable;
+
+        if (IsBatchContextDestroyed(remainingGl))
+            return FinalizeDestroyedBatch(remainingGl, scheduleNativeRetry: scheduleRetryOnFailure);
+
+        ReenqueueItems(currentCtx, remainingGl);
+        if (scheduleRetryOnFailure)
+            ScheduleBackgroundRetry(currentCtx);
         return GlCleanupOutcome.Retryable;
     }
 
     public GlCleanupOutcome TryDrainOnContext(long contextHandle, IPlatformGraphicsContext? hintContext = null)
+        => TryDrainOnContextCore(contextHandle, hintContext, scheduleRetryOnFailure: true);
+
+    private GlCleanupOutcome TryDrainOnContextCore(
+        long contextHandle,
+        IPlatformGraphicsContext? hintContext,
+        bool scheduleRetryOnFailure)
     {
         if (!HasPendingForContext(contextHandle))
             return GlCleanupOutcome.Succeeded;
 
         if (getCurrentEglContextHandle() == contextHandle)
-            return DrainCurrentContext();
+            return DrainCurrentContextCore(null, null, scheduleRetryOnFailure);
 
         IPlatformGraphicsContext? graphicsContext = null;
 
@@ -371,10 +413,7 @@ internal sealed class AndroidGlCleanupCoordinator
         {
             var hintState = ProbeContextState(hintContext, wasTracked: true);
             if (hintState == EglContextProbeState.Destroyed)
-            {
-                RemoveContextAsDestroyed(contextHandle);
-                return GlCleanupOutcome.ContextDestroyed;
-            }
+                return RemoveContextAsDestroyedCore(contextHandle, scheduleRetryOnFailure);
             if (hintState == EglContextProbeState.Alive)
                 graphicsContext = hintContext;
         }
@@ -388,8 +427,7 @@ internal sealed class AndroidGlCleanupCoordinator
             }
             else if (probeState == EglContextProbeState.Destroyed)
             {
-                RemoveContextAsDestroyed(contextHandle);
-                return GlCleanupOutcome.ContextDestroyed;
+                return RemoveContextAsDestroyedCore(contextHandle, scheduleRetryOnFailure);
             }
             else
             {
@@ -402,7 +440,7 @@ internal sealed class AndroidGlCleanupCoordinator
             using (graphicsContext.EnsureCurrent())
             {
                 if (getCurrentEglContextHandle() == contextHandle)
-                    return DrainCurrentContext();
+                    return DrainCurrentContextCore(null, null, scheduleRetryOnFailure);
 
                 ReportError($"EnsureCurrent did not bind expected EGL context 0x{contextHandle:X}.", null);
                 return GlCleanupOutcome.Retryable;
@@ -410,19 +448,48 @@ internal sealed class AndroidGlCleanupCoordinator
         }
         catch (ObjectDisposedException)
         {
-            RemoveContextAsDestroyed(contextHandle);
-            return GlCleanupOutcome.ContextDestroyed;
+            return RemoveContextAsDestroyedCore(contextHandle, scheduleRetryOnFailure);
         }
         catch (Exception ex)
         {
             ReportError($"Failed to bind EGL context 0x{contextHandle:X} for cleanup", ex);
             if (ProbeContextState(graphicsContext, wasTracked: true) == EglContextProbeState.Destroyed)
-            {
-                RemoveContextAsDestroyed(contextHandle);
-                return GlCleanupOutcome.ContextDestroyed;
-            }
+                return RemoveContextAsDestroyedCore(contextHandle, scheduleRetryOnFailure);
             return GlCleanupOutcome.Retryable;
         }
+    }
+
+    public GlCleanupOutcome DrainPendingNativeReleases()
+        => DrainPendingNativeReleasesCore(scheduleRetryOnFailure: true);
+
+    private GlCleanupOutcome DrainPendingNativeReleasesCore(bool scheduleRetryOnFailure)
+    {
+        List<IAndroidGlCleanupItem>? claimed;
+        lock (sync)
+        {
+            if (pendingNativeOnlyItems.Count == 0)
+                return GlCleanupOutcome.Succeeded;
+            claimed = new List<IAndroidGlCleanupItem>(pendingNativeOnlyItems);
+            pendingNativeOnlyItems.Clear();
+            Volatile.Write(ref pendingCount, pendingCount - claimed.Count);
+        }
+
+        List<IAndroidGlCleanupItem>? stillUnfinished = null;
+        for (int i = 0; i < claimed.Count; i++)
+        {
+            var item = claimed[i];
+            if (!item.IsNativeReleased && !item.TryReleaseNativeObjects(ReportError) && !item.IsNativeReleased)
+            {
+                stillUnfinished ??= new List<IAndroidGlCleanupItem>();
+                stillUnfinished.Add(item);
+            }
+        }
+
+        if (stillUnfinished is null)
+            return GlCleanupOutcome.Succeeded;
+
+        EnqueueNativeOnlyRetry(stillUnfinished, scheduleNativeRetry: scheduleRetryOnFailure);
+        return GlCleanupOutcome.Retryable;
     }
 
     public void DispatchBackgroundDrain(long contextHandle, long maxSequence)
@@ -443,7 +510,7 @@ internal sealed class AndroidGlCleanupCoordinator
 
         _ = Task.Run(() =>
         {
-            var outcome = TryDrainOnContext(contextHandle, candidate);
+            var outcome = TryDrainOnContextCore(contextHandle, candidate, scheduleRetryOnFailure: false);
             if (outcome == GlCleanupOutcome.Retryable)
                 ScheduleBackgroundRetry(contextHandle);
         });
@@ -451,7 +518,7 @@ internal sealed class AndroidGlCleanupCoordinator
 
     public void ScheduleBackgroundRetry(long contextHandle)
     {
-        if (maxBackgroundRetries <= 0 || !HasPendingForContext(contextHandle))
+        if (!HasPendingForContext(contextHandle))
             return;
 
         var (probeState, _) = FindContextState(contextHandle);
@@ -463,23 +530,29 @@ internal sealed class AndroidGlCleanupCoordinator
         if (probeState != EglContextProbeState.Alive)
             return;
 
+        if (maxBackgroundRetries <= 0)
+        {
+            StartContextDisposalWatchIfNeeded(contextHandle);
+            return;
+        }
+
         bool startLoop = false;
+        long targetSequence = 0;
         lock (sync)
         {
             if (!pendingByContext.TryGetValue(contextHandle, out var list) || list.Count == 0)
                 return;
 
+            latestSequenceByContext.TryGetValue(contextHandle, out targetSequence);
             if (activeRetryContexts.Add(contextHandle))
                 startLoop = true;
-            else
-                retriggerRetryContexts.Add(contextHandle);
         }
 
         if (startLoop)
-            _ = Task.Run(() => RunBackgroundRetryLoopAsync(contextHandle));
+            _ = Task.Run(() => RunBackgroundRetryLoopAsync(contextHandle, targetSequence));
     }
 
-    private async Task RunBackgroundRetryLoopAsync(long contextHandle)
+    private async Task RunBackgroundRetryLoopAsync(long contextHandle, long startedForSequence)
     {
         try
         {
@@ -493,7 +566,7 @@ internal sealed class AndroidGlCleanupCoordinator
                 if (!HasPendingForContext(contextHandle))
                     return;
 
-                var outcome = TryDrainOnContext(contextHandle);
+                var outcome = TryDrainOnContextCore(contextHandle, hintContext: null, scheduleRetryOnFailure: false);
                 if (outcome is GlCleanupOutcome.Succeeded or GlCleanupOutcome.ContextDestroyed)
                     return;
             }
@@ -501,7 +574,7 @@ internal sealed class AndroidGlCleanupCoordinator
             if (HasPendingForContext(contextHandle))
             {
                 ReportError(
-                    $"Android OES cleanup for EGL context 0x{contextHandle:X} remained retryable after {maxBackgroundRetries} background retries; items stay queued for the next GL pass or context disposal.",
+                    $"Android OES cleanup for EGL context 0x{contextHandle:X} remained retryable after {maxBackgroundRetries} background retries; monitoring context disposal while waiting for next GL pass.",
                     null);
             }
         }
@@ -511,45 +584,204 @@ internal sealed class AndroidGlCleanupCoordinator
         }
         finally
         {
-            bool reschedule = false;
+            bool rescheduleForNewWork = false;
+            bool startDisposalWatch = false;
+            long nextTargetSequence = 0;
             lock (sync)
             {
                 activeRetryContexts.Remove(contextHandle);
-                if (retriggerRetryContexts.Remove(contextHandle) &&
-                    pendingByContext.TryGetValue(contextHandle, out var list) && list.Count > 0)
+                if (pendingByContext.TryGetValue(contextHandle, out var list) && list.Count > 0)
                 {
-                    activeRetryContexts.Add(contextHandle);
-                    reschedule = true;
+                    latestSequenceByContext.TryGetValue(contextHandle, out nextTargetSequence);
+                    if (nextTargetSequence > startedForSequence)
+                    {
+                        activeRetryContexts.Add(contextHandle);
+                        rescheduleForNewWork = true;
+                    }
+                    else if (contextWatchInterval >= TimeSpan.Zero && activeWatchContexts.Add(contextHandle))
+                    {
+                        startDisposalWatch = true;
+                    }
                 }
             }
 
-            if (reschedule)
-                _ = Task.Run(() => RunBackgroundRetryLoopAsync(contextHandle));
+            if (rescheduleForNewWork)
+                _ = Task.Run(() => RunBackgroundRetryLoopAsync(contextHandle, nextTargetSequence));
+            else if (startDisposalWatch)
+                _ = Task.Run(() => RunContextDisposalWatchAsync(contextHandle));
         }
     }
 
-    public void RemoveContextAsDestroyed(long contextHandle)
+    private void StartContextDisposalWatchIfNeeded(long contextHandle)
+    {
+        if (contextWatchInterval < TimeSpan.Zero)
+            return;
+
+        bool startWatch = false;
+        lock (sync)
+        {
+            if (pendingByContext.TryGetValue(contextHandle, out var list) && list.Count > 0 &&
+                !activeRetryContexts.Contains(contextHandle) &&
+                activeWatchContexts.Add(contextHandle))
+            {
+                startWatch = true;
+            }
+        }
+
+        if (startWatch)
+            _ = Task.Run(() => RunContextDisposalWatchAsync(contextHandle));
+    }
+
+    private async Task RunContextDisposalWatchAsync(long contextHandle)
+    {
+        try
+        {
+            while (HasPendingForContext(contextHandle))
+            {
+                if (contextWatchInterval > TimeSpan.Zero)
+                    await Task.Delay(contextWatchInterval).ConfigureAwait(false);
+                else
+                    await Task.Yield();
+
+                var (probeState, _) = FindContextState(contextHandle);
+                if (probeState == EglContextProbeState.Destroyed)
+                {
+                    RemoveContextAsDestroyed(contextHandle);
+                    return;
+                }
+
+                if (probeState == EglContextProbeState.Unknown)
+                    return;
+            }
+        }
+        catch (Exception ex)
+        {
+            ReportError($"Unexpected failure in Android EGL context disposal watcher for context 0x{contextHandle:X}", ex);
+        }
+        finally
+        {
+            lock (sync)
+            {
+                activeWatchContexts.Remove(contextHandle);
+            }
+        }
+    }
+
+    public GlCleanupOutcome RemoveContextAsDestroyed(long contextHandle)
+        => RemoveContextAsDestroyedCore(contextHandle, scheduleNativeRetry: true);
+
+    private GlCleanupOutcome RemoveContextAsDestroyedCore(long contextHandle, bool scheduleNativeRetry)
     {
         List<IAndroidGlCleanupItem>? removed;
         lock (sync)
         {
-            retriggerRetryContexts.Remove(contextHandle);
             if (!pendingByContext.Remove(contextHandle, out removed) || removed.Count == 0)
-                return;
+                return GlCleanupOutcome.ContextDestroyed;
             Volatile.Write(ref pendingCount, pendingCount - removed.Count);
         }
 
-        ReleaseBatchAsDestroyed(removed);
+        return FinalizeDestroyedBatch(removed, scheduleNativeRetry);
     }
 
-    private void ReleaseBatchAsDestroyed(List<IAndroidGlCleanupItem> items)
+    private GlCleanupOutcome FinalizeDestroyedBatch(List<IAndroidGlCleanupItem> items, bool scheduleNativeRetry)
     {
+        List<IAndroidGlCleanupItem>? unfinishedNative = null;
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i];
-            if (!item.IsNativeReleased)
-                item.TryReleaseNativeObjects(ReportError);
             item.MarkGlDeleted();
+            if (!item.IsNativeReleased && !item.TryReleaseNativeObjects(ReportError) && !item.IsNativeReleased)
+            {
+                unfinishedNative ??= new List<IAndroidGlCleanupItem>();
+                unfinishedNative.Add(item);
+            }
+        }
+
+        if (unfinishedNative is null)
+            return GlCleanupOutcome.ContextDestroyed;
+
+        EnqueueNativeOnlyRetry(unfinishedNative, scheduleNativeRetry);
+        return GlCleanupOutcome.Retryable;
+    }
+
+    private void EnqueueNativeOnlyRetry(List<IAndroidGlCleanupItem> items, bool scheduleNativeRetry)
+    {
+        if (items.Count == 0) return;
+
+        bool startNativeLoop = false;
+        lock (sync)
+        {
+            pendingNativeOnlyItems.AddRange(items);
+            Volatile.Write(ref pendingCount, pendingCount + items.Count);
+            if (scheduleNativeRetry && maxBackgroundRetries > 0)
+            {
+                if (!nativeRetryActive)
+                {
+                    nativeRetryActive = true;
+                    startNativeLoop = true;
+                }
+                else
+                {
+                    nativeRetryRetrigger = true;
+                }
+            }
+        }
+
+        if (startNativeLoop)
+            _ = Task.Run(RunNativeReleaseRetryLoopAsync);
+    }
+
+    private async Task RunNativeReleaseRetryLoopAsync()
+    {
+        try
+        {
+            for (int attempt = 0; attempt < maxBackgroundRetries; attempt++)
+            {
+                var delay = retryDelays[Math.Min(attempt, retryDelays.Length - 1)];
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay).ConfigureAwait(false);
+
+                var outcome = DrainPendingNativeReleasesCore(scheduleRetryOnFailure: false);
+                if (outcome == GlCleanupOutcome.Succeeded)
+                    return;
+            }
+
+            bool stillPending;
+            lock (sync)
+            {
+                stillPending = pendingNativeOnlyItems.Count > 0;
+            }
+            if (stillPending)
+            {
+                ReportError(
+                    $"Android OES native object release remained incomplete after {maxBackgroundRetries} retries; items remain queued for retry.",
+                    null);
+            }
+        }
+        catch (Exception ex)
+        {
+            ReportError("Unexpected failure in Android OES native release retry loop", ex);
+        }
+        finally
+        {
+            bool reschedule = false;
+            lock (sync)
+            {
+                nativeRetryActive = false;
+                if (nativeRetryRetrigger && pendingNativeOnlyItems.Count > 0)
+                {
+                    nativeRetryRetrigger = false;
+                    nativeRetryActive = true;
+                    reschedule = true;
+                }
+                else
+                {
+                    nativeRetryRetrigger = false;
+                }
+            }
+
+            if (reschedule)
+                _ = Task.Run(RunNativeReleaseRetryLoopAsync);
         }
     }
 
@@ -622,8 +854,9 @@ internal sealed class AndroidGlCleanupCoordinator
 
     private static void DefaultLogError(string message, Exception? exception)
     {
-        Debug.WriteLine(exception is null
+        var formatted = exception is null
             ? $"[LuminaUI.Video.Android] {message}"
-            : $"[LuminaUI.Video.Android] {message}: {exception}");
+            : $"[LuminaUI.Video.Android] {message}: {exception}";
+        Trace.TraceError(formatted);
     }
 }
