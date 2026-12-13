@@ -95,7 +95,7 @@ internal sealed class AndroidVideoVisual : Control
     public void Stop()
     {
         stopped = true;
-        directState.StopAndRelease();
+        directState.StopAndRelease(permanent: true);
         fallbackSurface?.Stop();
     }
 
@@ -103,7 +103,7 @@ internal sealed class AndroidVideoVisual : Control
     {
         if (usingFallback || stopped) return;
         usingFallback = true;
-        directState.StopAndRelease();
+        directState.StopAndRelease(permanent: true);
         fallbackSurface = new AndroidVideoSurface(owner)
         {
             RenderTransformOrigin = RelativePoint.TopLeft,
@@ -121,7 +121,7 @@ internal sealed class AndroidVideoVisual : Control
     {
         base.OnAttachedToVisualTree(e);
         attachedTopLevel = TopLevel.GetTopLevel(this);
-        directState.SetHostContext(ElementComposition.GetElementVisual(this)?.Compositor, attachedTopLevel);
+        directState.OnAttached(ElementComposition.GetElementVisual(this)?.Compositor, attachedTopLevel);
         if (attachedTopLevel is not null)
         {
             renderScaling = attachedTopLevel.RenderScaling > 0 ? attachedTopLevel.RenderScaling : 1;
@@ -140,7 +140,7 @@ internal sealed class AndroidVideoVisual : Control
             attachedTopLevel = null;
         }
         if (!usingFallback)
-            directState.StopAndRelease();
+            directState.StopAndRelease(permanent: false);
         base.OnDetachedFromVisualTree(e);
     }
 
@@ -261,28 +261,108 @@ internal sealed class AndroidVideoVisual : Control
             public WeakReference<IPlatformGraphicsContext?> GraphicsContext { get; } = graphicsContext;
         }
 
+        private enum InitResult
+        {
+            Initialized,
+            Cancelled,
+            Failed,
+        }
+
+        private sealed class OesResources(
+            SurfaceTexture texture,
+            Surface surface,
+            DirectFrameListener listener,
+            int textureId,
+            long ownerGlContextHandle,
+            IPlatformGraphicsContext? ownerGraphicsContext)
+        {
+            private readonly object gate = new();
+            private int activeUsers;
+            private bool releaseRequested;
+            private bool released;
+            private Action<OesResources>? onRelease;
+
+            public SurfaceTexture Texture { get; } = texture;
+            public Surface Surface { get; } = surface;
+            public DirectFrameListener Listener { get; } = listener;
+            public int TextureId { get; } = textureId;
+            public long OwnerGlContextHandle { get; } = ownerGlContextHandle;
+            public IPlatformGraphicsContext? OwnerGraphicsContext { get; } = ownerGraphicsContext;
+            public bool IsReleaseRequested => Volatile.Read(ref releaseRequested);
+
+            public bool TryEnterRender()
+            {
+                lock (gate)
+                {
+                    if (releaseRequested || released)
+                        return false;
+                    activeUsers++;
+                    return true;
+                }
+            }
+
+            public void ExitRender()
+            {
+                Action<OesResources>? callback = null;
+                lock (gate)
+                {
+                    activeUsers--;
+                    if (activeUsers == 0 && releaseRequested && !released)
+                    {
+                        released = true;
+                        callback = onRelease;
+                        onRelease = null;
+                    }
+                }
+                callback?.Invoke(this);
+            }
+
+            public void RequestRelease(Action<OesResources> releaseAction)
+            {
+                bool runNow = false;
+                lock (gate)
+                {
+                    if (released)
+                        return;
+                    Volatile.Write(ref releaseRequested, true);
+                    if (activeUsers == 0)
+                    {
+                        released = true;
+                        runNow = true;
+                    }
+                    else
+                    {
+                        onRelease = releaseAction;
+                    }
+                }
+                if (runNow)
+                    releaseAction(this);
+            }
+        }
+
         private readonly AndroidVideoVisual host = host;
         private readonly object sync = new();
         private readonly float[] transform = new float[16];
         private Compositor? compositor;
         private WeakReference<TopLevel>? hostTopLevel;
-        private IPlatformGraphicsContext? ownerGraphicsContext;
-        private SurfaceTexture? texture;
-        private Surface? surface;
-        private DirectFrameListener? listener;
-        private int textureId;
-        private long ownerGlContextHandle;
+        private OesResources? currentResources;
         private int active, pending, generation;
-        private bool initialized, hasFrame, failedOrFallback;
+        private bool canInitialize, permanentlyStopped, hasFrame;
+        private volatile bool failedOrFallback;
         private int videoWidth, videoHeight;
         private float pixelRatio = 1;
 
-        public void SetHostContext(Compositor? targetCompositor, TopLevel? topLevel)
+        public void OnAttached(Compositor? targetCompositor, TopLevel? topLevel)
         {
-            if (targetCompositor is not null)
-                compositor = targetCompositor;
-            if (topLevel is not null)
-                hostTopLevel = new WeakReference<TopLevel>(topLevel);
+            lock (sync)
+            {
+                if (targetCompositor is not null)
+                    compositor = targetCompositor;
+                if (topLevel is not null)
+                    hostTopLevel = new WeakReference<TopLevel>(topLevel);
+                if (!permanentlyStopped)
+                    canInitialize = true;
+            }
         }
 
         public void SetVideoSize(int width, int height, float ratio)
@@ -304,56 +384,47 @@ internal sealed class AndroidVideoVisual : Control
             }
         }
 
-        public void StopAndRelease()
+        public void StopAndRelease(bool permanent)
         {
-            Interlocked.Increment(ref generation);
-            Volatile.Write(ref active, 0);
-            Surface? oldSurface;
-            SurfaceTexture? oldTexture;
-            DirectFrameListener? oldListener;
-            int oldTextureId;
-            long oldContextHandle;
-            IPlatformGraphicsContext? oldGraphicsContext;
+            OesResources? oldResources;
             Compositor? targetCompositor;
             WeakReference<TopLevel>? targetTopLevel;
+            int releaseGen;
             lock (sync)
             {
-                oldSurface = surface;
-                oldTexture = texture;
-                oldListener = listener;
-                oldTextureId = textureId;
-                oldContextHandle = ownerGlContextHandle;
-                oldGraphicsContext = ownerGraphicsContext;
+                if (permanent)
+                    permanentlyStopped = true;
+                canInitialize = false;
+                Volatile.Write(ref active, 0);
+                releaseGen = Interlocked.Increment(ref generation);
+                oldResources = currentResources;
                 targetCompositor = compositor;
                 targetTopLevel = hostTopLevel;
-                surface = null;
-                texture = null;
-                listener = null;
+                currentResources = null;
                 hasFrame = false;
-                initialized = false;
-                textureId = 0;
-                ownerGlContextHandle = 0;
-                ownerGraphicsContext = null;
+                Interlocked.Exchange(ref pending, 0);
             }
-            oldTexture?.SetOnFrameAvailableListener(null);
-            if (oldSurface is not null || oldTexture is not null)
+
+            if (oldResources is null)
+                return;
+
+            DispatchToUi(() =>
             {
-                DispatchToUi(() =>
-                {
+                if (Volatile.Read(ref generation) == releaseGen)
                     owner.SetSurface(null);
-                    oldSurface?.Release();
-                    oldTexture?.Release();
-                    oldSurface?.Dispose();
-                    oldTexture?.Dispose();
-                    oldListener?.Dispose();
-                    if (oldTextureId != 0 && oldContextHandle != 0)
-                        EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, oldGraphicsContext, targetCompositor, targetTopLevel);
-                });
-            }
-            else if (oldTextureId != 0 && oldContextHandle != 0)
+            });
+
+            oldResources.RequestRelease(res => DispatchToUi(() =>
             {
-                DispatchToUi(() => EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, oldGraphicsContext, targetCompositor, targetTopLevel));
-            }
+                res.Texture.SetOnFrameAvailableListener(null);
+                res.Surface.Release();
+                res.Texture.Release();
+                res.Surface.Dispose();
+                res.Texture.Dispose();
+                res.Listener.Dispose();
+                if (res.TextureId != 0 && res.OwnerGlContextHandle != 0)
+                    EnqueueAndScheduleGlDelete(res.TextureId, res.OwnerGlContextHandle, res.OwnerGraphicsContext, targetCompositor, targetTopLevel);
+            }));
         }
 
         private static void EnqueueAndScheduleGlDelete(
@@ -604,101 +675,138 @@ internal sealed class AndroidVideoVisual : Control
 
             DrainPendingDeleteTextures(grContext);
 
-            if (!initialized)
+            bool needsInit;
+            int initGen;
+            lock (sync)
             {
-                if (!InitializeOnGlThread(lease, grContext))
+                if (!canInitialize || permanentlyStopped || failedOrFallback)
+                    return;
+                needsInit = currentResources is null;
+                initGen = generation;
+            }
+
+            if (needsInit)
+            {
+                var initResult = InitializeOnGlThread(lease, grContext, initGen);
+                if (initResult == InitResult.Failed)
                 {
                     TriggerFallback();
                     return;
                 }
+                if (initResult == InitResult.Cancelled)
+                    return;
             }
 
-            SurfaceTexture? tex;
-            int texId, vw, vh;
+            OesResources? res;
+            int vw, vh;
             float ratio;
             lock (sync)
             {
-                tex = texture;
-                texId = textureId;
+                res = currentResources;
+                if (res is null || !res.TryEnterRender())
+                    return;
                 vw = videoWidth;
                 vh = videoHeight;
                 ratio = pixelRatio;
             }
 
-            if (tex is null || texId == 0) return;
-
-            if (Interlocked.Exchange(ref pending, 0) != 0)
+            try
             {
-                // Flush pending GPU commands that may still be sampling the previous OES buffer.
-                grContext.Flush(submit: true);
-                tex.UpdateTexImage();
-                tex.GetTransformMatrix(transform);
-                grContext.ResetContext();
-                hasFrame = true;
+                if (res.TextureId == 0) return;
+
+                if (Interlocked.Exchange(ref pending, 0) != 0)
+                {
+                    // Flush pending GPU commands that may still be sampling the previous OES buffer.
+                    grContext.Flush(submit: true);
+                    res.Texture.UpdateTexImage();
+                    res.Texture.GetTransformMatrix(transform);
+                    grContext.ResetContext();
+                    lock (sync)
+                    {
+                        if (ReferenceEquals(currentResources, res))
+                            hasFrame = true;
+                    }
+                }
+
+                bool readyToDraw;
+                lock (sync)
+                {
+                    readyToDraw = hasFrame && ReferenceEquals(currentResources, res);
+                }
+                if (!readyToDraw || vw <= 0 || vh <= 0) return;
+
+                // Fall back to OpenGL shader path for rotated/sheared surface transforms.
+                if (MathF.Abs(transform[1]) > 1e-4f || MathF.Abs(transform[4]) > 1e-4f)
+                {
+                    TriggerFallback();
+                    return;
+                }
+
+                var origin = transform[5] <= 0 ? GRSurfaceOrigin.TopLeft : GRSurfaceOrigin.BottomLeft;
+                var glInfo = new GRGlTextureInfo(ExternalTexture, (uint)res.TextureId, GlRgba8);
+                using var backendTexture = new GRBackendTexture(vw, vh, false, glInfo);
+                using var image = SKImage.FromTexture(grContext, backendTexture, origin, SKColorType.Rgba8888);
+                if (image is null)
+                {
+                    TriggerFallback();
+                    return;
+                }
+
+                // Compute axis-aligned source crop rect from SurfaceTexture transform matrix.
+                float u0 = transform[12];
+                float u1 = transform[12] + transform[0];
+                float leftU = Math.Clamp(MathF.Min(u0, u1), 0f, 1f);
+                float rightU = Math.Clamp(MathF.Max(u0, u1), 0f, 1f);
+
+                float vBottom = transform[13];
+                float vTop = transform[13] + transform[5];
+                float topV, bottomV;
+                if (origin == GRSurfaceOrigin.TopLeft)
+                {
+                    topV = Math.Clamp(MathF.Min(vTop, vBottom), 0f, 1f);
+                    bottomV = Math.Clamp(MathF.Max(vTop, vBottom), 0f, 1f);
+                }
+                else
+                {
+                    topV = Math.Clamp(1f - MathF.Max(vTop, vBottom), 0f, 1f);
+                    bottomV = Math.Clamp(1f - MathF.Min(vTop, vBottom), 0f, 1f);
+                }
+
+                var srcRect = new SKRect(leftU * vw, topV * vh, rightU * vw, bottomV * vh);
+                if (srcRect.Width <= 0 || srcRect.Height <= 0)
+                    srcRect = new SKRect(0, 0, vw, vh);
+
+                var dest = CalculateDestRect(bounds.Size, vw * (double)ratio, vh, stretch);
+                var dstRect = new SKRect((float)dest.X, (float)dest.Y, (float)(dest.X + dest.Width), (float)(dest.Y + dest.Height));
+
+                using var paint = new SKPaint { IsAntialias = false, BlendMode = SKBlendMode.Src };
+                canvas.Save();
+                canvas.ClipRect(new SKRect(0, 0, (float)bounds.Width, (float)bounds.Height));
+                canvas.DrawImage(image, srcRect, dstRect, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None), paint);
+                canvas.Restore();
             }
-
-            if (!hasFrame || vw <= 0 || vh <= 0) return;
-
-            // Fall back to OpenGL shader path for rotated/sheared surface transforms.
-            if (MathF.Abs(transform[1]) > 1e-4f || MathF.Abs(transform[4]) > 1e-4f)
+            finally
             {
-                TriggerFallback();
-                return;
+                if (res.IsReleaseRequested)
+                {
+                    try { grContext.Flush(submit: true); } catch { }
+                }
+                res.ExitRender();
             }
-
-            var origin = transform[5] <= 0 ? GRSurfaceOrigin.TopLeft : GRSurfaceOrigin.BottomLeft;
-            var glInfo = new GRGlTextureInfo(ExternalTexture, (uint)texId, GlRgba8);
-            using var backendTexture = new GRBackendTexture(vw, vh, false, glInfo);
-            using var image = SKImage.FromTexture(grContext, backendTexture, origin, SKColorType.Rgba8888);
-            if (image is null)
-            {
-                TriggerFallback();
-                return;
-            }
-
-            // Compute axis-aligned source crop rect from SurfaceTexture transform matrix.
-            float u0 = transform[12];
-            float u1 = transform[12] + transform[0];
-            float leftU = Math.Clamp(MathF.Min(u0, u1), 0f, 1f);
-            float rightU = Math.Clamp(MathF.Max(u0, u1), 0f, 1f);
-
-            float vBottom = transform[13];
-            float vTop = transform[13] + transform[5];
-            float topV, bottomV;
-            if (origin == GRSurfaceOrigin.TopLeft)
-            {
-                topV = Math.Clamp(MathF.Min(vTop, vBottom), 0f, 1f);
-                bottomV = Math.Clamp(MathF.Max(vTop, vBottom), 0f, 1f);
-            }
-            else
-            {
-                topV = Math.Clamp(1f - MathF.Max(vTop, vBottom), 0f, 1f);
-                bottomV = Math.Clamp(1f - MathF.Min(vTop, vBottom), 0f, 1f);
-            }
-
-            var srcRect = new SKRect(leftU * vw, topV * vh, rightU * vw, bottomV * vh);
-            if (srcRect.Width <= 0 || srcRect.Height <= 0)
-                srcRect = new SKRect(0, 0, vw, vh);
-
-            var dest = CalculateDestRect(bounds.Size, vw * (double)ratio, vh, stretch);
-            var dstRect = new SKRect((float)dest.X, (float)dest.Y, (float)(dest.X + dest.Width), (float)(dest.Y + dest.Height));
-
-            using var paint = new SKPaint { IsAntialias = false, BlendMode = SKBlendMode.Src };
-            canvas.Save();
-            canvas.ClipRect(new SKRect(0, 0, (float)bounds.Width, (float)bounds.Height));
-            canvas.DrawImage(image, srcRect, dstRect, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None), paint);
-            canvas.Restore();
         }
 
-        private bool InitializeOnGlThread(ISkiaSharpApiLease lease, GRContext grContext)
+        private InitResult InitializeOnGlThread(ISkiaSharpApiLease lease, GRContext grContext, int expectedGeneration)
         {
             int generatedTextureId = 0;
+            SurfaceTexture? st = null;
+            DirectFrameListener? fl = null;
+            Surface? s = null;
             try
             {
                 DrainPendingDeleteTextures(grContext);
                 var extensions = GLES20.GlGetString(GLES20.GlExtensions) ?? string.Empty;
                 if (!extensions.Contains("GL_OES_EGL_image_external", StringComparison.Ordinal))
-                    return false;
+                    return InitResult.Failed;
 
                 var glCtxHandle = GetCurrentEglContextHandle();
                 IPlatformGraphicsContext? graphicsContext = null;
@@ -708,7 +816,7 @@ internal sealed class AndroidVideoVisual : Control
                 int[] ids = new int[1];
                 GLES20.GlGenTextures(1, ids, 0);
                 generatedTextureId = ids[0];
-                if (generatedTextureId == 0) return false;
+                if (generatedTextureId == 0) return InitResult.Failed;
 
                 GLES20.GlBindTexture(ExternalTexture, generatedTextureId);
                 GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMinFilter, GLES20.GlLinear);
@@ -718,40 +826,68 @@ internal sealed class AndroidVideoVisual : Control
                 GLES20.GlBindTexture(ExternalTexture, 0);
                 grContext.ResetContext();
 
-                var st = new SurfaceTexture(generatedTextureId);
-                var fl = new DirectFrameListener(this);
+                st = new SurfaceTexture(generatedTextureId);
+                fl = new DirectFrameListener(this);
                 st.SetOnFrameAvailableListener(fl);
-                var s = new Surface(st);
+                s = new Surface(st);
 
-                int current;
+                var created = new OesResources(st, s, fl, generatedTextureId, glCtxHandle, graphicsContext);
+                int current = 0;
+                bool committed = false;
                 lock (sync)
                 {
-                    textureId = generatedTextureId;
-                    ownerGlContextHandle = glCtxHandle;
-                    ownerGraphicsContext = graphicsContext;
-                    texture = st;
-                    listener = fl;
-                    surface = s;
-                    initialized = true;
-                    Volatile.Write(ref active, 1);
-                    current = Interlocked.Increment(ref generation);
+                    if (canInitialize && !permanentlyStopped && !failedOrFallback &&
+                        currentResources is null && generation == expectedGeneration)
+                    {
+                        currentResources = created;
+                        Volatile.Write(ref active, 1);
+                        current = Interlocked.Increment(ref generation);
+                        committed = true;
+                    }
                 }
 
+                if (!committed)
+                {
+                    CleanupUncommittedInit(st, s, fl, generatedTextureId, grContext);
+                    return InitResult.Cancelled;
+                }
+
+                var boundSurface = s;
                 DispatchToUi(() =>
                 {
                     if (Volatile.Read(ref active) != 0 && current == Volatile.Read(ref generation))
-                        owner.SetSurface(s, "GPU (Skia OES direct)");
+                        owner.SetSurface(boundSurface, "GPU (Skia OES direct)");
                 });
-                return true;
+                return InitResult.Initialized;
             }
             catch
             {
-                if (generatedTextureId != 0)
+                CleanupUncommittedInit(st, s, fl, generatedTextureId, grContext);
+                return InitResult.Failed;
+            }
+        }
+
+        private static void CleanupUncommittedInit(
+            SurfaceTexture? st,
+            Surface? s,
+            DirectFrameListener? fl,
+            int generatedTextureId,
+            GRContext grContext)
+        {
+            try { st?.SetOnFrameAvailableListener(null); } catch { }
+            try { s?.Release(); } catch { }
+            try { st?.Release(); } catch { }
+            try { s?.Dispose(); } catch { }
+            try { st?.Dispose(); } catch { }
+            try { fl?.Dispose(); } catch { }
+            if (generatedTextureId != 0)
+            {
+                try
                 {
                     GLES20.GlDeleteTextures(1, [generatedTextureId], 0);
                     grContext.ResetContext();
                 }
-                return false;
+                catch { }
             }
         }
 
