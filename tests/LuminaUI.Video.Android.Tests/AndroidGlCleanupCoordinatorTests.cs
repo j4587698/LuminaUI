@@ -660,6 +660,118 @@ public sealed class AndroidGlCleanupCoordinatorTests
         Assert.Contains(messages, m => m.Contains("Release visibility check", StringComparison.Ordinal) && m.Contains("boom", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task EnqueueItemWithGlAlreadyDeleted_RoutesDirectlyToNativeOnlyRetryWithoutNeedingEglContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ctx = new FakeGraphicsContext(_ => { });
+        var deletedTextures = new List<int>();
+        var coordinator = new AndroidGlCleanupCoordinator(
+            () => 0,
+            () => { },
+            ids => deletedTextures.AddRange(ids),
+            (_, _) => { },
+            retryDelays: [TimeSpan.FromMilliseconds(10)],
+            maxBackgroundRetries: 3);
+
+        var item = new FakeCleanupItem(1301, 0xD00, ctx)
+        {
+            Step1FailCount = 1,
+        };
+        item.MarkGlDeleted(); // Simulates inline GL delete succeeded while a native release step failed.
+
+        var (_, outcome) = coordinator.Enqueue(item);
+        Assert.Equal(GlCleanupOutcome.Retryable, outcome);
+        Assert.False(coordinator.HasPendingForContext(0xD00));
+
+        for (int i = 0; i < 100 && coordinator.PendingCount > 0; i++)
+            await Task.Delay(10, ct);
+
+        Assert.Equal(0, coordinator.PendingCount);
+        Assert.True(item.IsNativeReleased);
+        Assert.Empty(deletedTextures);
+        Assert.Equal(0, ctx.EnsureCurrentCalls);
+    }
+
+    [Fact]
+    public async Task BackgroundRetryLoop_WhenGlDeletesButNativeFails_StartsNativeOnlyRetryInsteadOfStrandingItem()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        long currentCtx = 0;
+        var deletedTextures = new ConcurrentBag<int>();
+        var ctx = new FakeGraphicsContext(bound => Volatile.Write(ref currentCtx, bound ? 0xE00 : 0))
+        {
+            EnsureCurrentFailuresRemaining = 1,
+        };
+
+        var coordinator = new AndroidGlCleanupCoordinator(
+            () => Volatile.Read(ref currentCtx),
+            () => { },
+            ids => { foreach (var id in ids) deletedTextures.Add(id); },
+            (_, _) => { },
+            retryDelays: [TimeSpan.FromMilliseconds(10)],
+            maxBackgroundRetries: 3);
+
+        var item = new FakeCleanupItem(1401, 0xE00, ctx)
+        {
+            Step1FailCount = 1,
+        };
+        var (seq, _) = coordinator.Enqueue(item);
+
+        // Initial background drain fails EnsureCurrent; retry #1 binds EGL, deletes GL texture,
+        // fails native step1 once, and must hand off to native-only retry loop without stranding.
+        coordinator.DispatchBackgroundDrain(0xE00, seq);
+
+        for (int i = 0; i < 150 && coordinator.PendingCount > 0; i++)
+            await Task.Delay(10, ct);
+
+        Assert.Equal(0, coordinator.PendingCount);
+        Assert.True(item.IsNativeReleased);
+        Assert.True(item.IsGlDeleted);
+        Assert.Single(deletedTextures, 1401);
+    }
+
+    [Fact]
+    public async Task DisposalWatcher_SurvivesTransientIsLostExceptionAndCleansUpOnceContextIsDisposed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ctx = new FakeGraphicsContext(_ => { })
+        {
+            EnsureCurrentFailuresRemaining = 100,
+        };
+
+        var coordinator = new AndroidGlCleanupCoordinator(
+            () => 0,
+            () => { },
+            _ => { },
+            (_, _) => { },
+            retryDelays: [TimeSpan.FromMilliseconds(5)],
+            maxBackgroundRetries: 1,
+            contextWatchInterval: TimeSpan.FromMilliseconds(15));
+
+        var item = new FakeCleanupItem(1501, 0xF00, ctx);
+        var (seq, _) = coordinator.Enqueue(item);
+
+        coordinator.DispatchBackgroundDrain(0xF00, seq);
+        await Task.Delay(50, ct);
+
+        // Inject a transient non-ObjectDisposedException while the disposal watcher is active.
+        ctx.IsLostException = new InvalidOperationException("Transient probe error");
+        await Task.Delay(45, ct);
+        Assert.Equal(1, coordinator.PendingCount);
+        Assert.False(item.IsNativeReleased);
+
+        // Now dispose the context; watcher must still be alive and clean up the item.
+        ctx.Dispose();
+
+        for (int i = 0; i < 100 && coordinator.PendingCount > 0; i++)
+            await Task.Delay(10, ct);
+
+        Assert.Equal(0, coordinator.PendingCount);
+        Assert.True(item.IsNativeReleased);
+        Assert.True(item.IsGlDeleted);
+    }
+
     private sealed class CapturingTraceListener(ConcurrentBag<string> messages) : TraceListener
     {
         public override void Write(string? message)
