@@ -288,7 +288,6 @@ internal sealed class AndroidVideoVisual : Control
             public int TextureId { get; } = textureId;
             public long OwnerGlContextHandle { get; } = ownerGlContextHandle;
             public IPlatformGraphicsContext? OwnerGraphicsContext { get; } = ownerGraphicsContext;
-            public bool IsReleaseRequested => Volatile.Read(ref releaseRequested);
 
             public bool TryEnterRender()
             {
@@ -301,7 +300,7 @@ internal sealed class AndroidVideoVisual : Control
                 }
             }
 
-            public void ExitRender()
+            public void ExitRender(Action? beforeRelease = null)
             {
                 Action<OesResources>? callback = null;
                 lock (gate)
@@ -314,7 +313,11 @@ internal sealed class AndroidVideoVisual : Control
                         onRelease = null;
                     }
                 }
-                callback?.Invoke(this);
+                if (callback is not null)
+                {
+                    beforeRelease?.Invoke();
+                    callback(this);
+                }
             }
 
             public void RequestRelease(Action<OesResources> releaseAction)
@@ -324,7 +327,7 @@ internal sealed class AndroidVideoVisual : Control
                 {
                     if (released)
                         return;
-                    Volatile.Write(ref releaseRequested, true);
+                    releaseRequested = true;
                     if (activeUsers == 0)
                     {
                         released = true;
@@ -346,7 +349,7 @@ internal sealed class AndroidVideoVisual : Control
         private Compositor? compositor;
         private WeakReference<TopLevel>? hostTopLevel;
         private OesResources? currentResources;
-        private int active, pending, generation;
+        private int active, pending, generation, frameEpoch;
         private bool canInitialize, permanentlyStopped, hasFrame;
         private volatile bool failedOrFallback;
         private int videoWidth, videoHeight;
@@ -379,6 +382,7 @@ internal sealed class AndroidVideoVisual : Control
         {
             lock (sync)
             {
+                frameEpoch++;
                 hasFrame = false;
                 Interlocked.Exchange(ref pending, 0);
             }
@@ -397,6 +401,7 @@ internal sealed class AndroidVideoVisual : Control
                 canInitialize = false;
                 Volatile.Write(ref active, 0);
                 releaseGen = Interlocked.Increment(ref generation);
+                frameEpoch++;
                 oldResources = currentResources;
                 targetCompositor = compositor;
                 targetTopLevel = hostTopLevel;
@@ -700,6 +705,8 @@ internal sealed class AndroidVideoVisual : Control
             OesResources? res;
             int vw, vh;
             float ratio;
+            int updateEpoch;
+            bool shouldUpdate;
             lock (sync)
             {
                 res = currentResources;
@@ -708,13 +715,16 @@ internal sealed class AndroidVideoVisual : Control
                 vw = videoWidth;
                 vh = videoHeight;
                 ratio = pixelRatio;
+                updateEpoch = frameEpoch;
+                shouldUpdate = Interlocked.Exchange(ref pending, 0) != 0;
             }
 
+            bool drewImage = false;
             try
             {
                 if (res.TextureId == 0) return;
 
-                if (Interlocked.Exchange(ref pending, 0) != 0)
+                if (shouldUpdate)
                 {
                     // Flush pending GPU commands that may still be sampling the previous OES buffer.
                     grContext.Flush(submit: true);
@@ -723,7 +733,7 @@ internal sealed class AndroidVideoVisual : Control
                     grContext.ResetContext();
                     lock (sync)
                     {
-                        if (ReferenceEquals(currentResources, res))
+                        if (ReferenceEquals(currentResources, res) && frameEpoch == updateEpoch)
                             hasFrame = true;
                     }
                 }
@@ -731,7 +741,7 @@ internal sealed class AndroidVideoVisual : Control
                 bool readyToDraw;
                 lock (sync)
                 {
-                    readyToDraw = hasFrame && ReferenceEquals(currentResources, res);
+                    readyToDraw = hasFrame && ReferenceEquals(currentResources, res) && frameEpoch == updateEpoch;
                 }
                 if (!readyToDraw || vw <= 0 || vh <= 0) return;
 
@@ -784,14 +794,18 @@ internal sealed class AndroidVideoVisual : Control
                 canvas.ClipRect(new SKRect(0, 0, (float)bounds.Width, (float)bounds.Height));
                 canvas.DrawImage(image, srcRect, dstRect, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None), paint);
                 canvas.Restore();
+                drewImage = true;
+                // Submit the draw while the borrowed OES texture and render lease are still active.
+                grContext.Flush(submit: true);
             }
             finally
             {
-                if (res.IsReleaseRequested)
-                {
-                    try { grContext.Flush(submit: true); } catch { }
-                }
-                res.ExitRender();
+                res.ExitRender(drewImage
+                    ? () =>
+                    {
+                        try { grContext.Flush(submit: true, synchronous: true); } catch { }
+                    }
+                    : null);
             }
         }
 
