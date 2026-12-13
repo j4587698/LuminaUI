@@ -1,6 +1,10 @@
+using System;
+using System.Collections.Generic;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
+using Avalonia.Styling;
 using LuminaUI.Controls;
 using Xunit;
 
@@ -31,6 +35,80 @@ public sealed class LuminaWindowTests
 
         window.UseWindowGlass = false;
         Assert.Equal(new[] { WindowTransparencyLevel.None }, window.TransparencyLevelHint);
+    }
+
+    [AvaloniaFact]
+    public void ExplicitBackgroundIsNotOverwrittenOnShowStateThemeOrChromeChanges()
+    {
+        var customBrush = new SolidColorBrush(Colors.Crimson);
+        var window = new LuminaWindow
+        {
+            Background = customBrush,
+            ContentBackground = new SolidColorBrush(Colors.SteelBlue)
+        };
+
+        window.Show();
+        try
+        {
+            Assert.Same(customBrush, window.Background);
+
+            window.WindowState = WindowState.Maximized;
+            Assert.Same(customBrush, window.Background);
+
+            window.RequestedThemeVariant = ThemeVariant.Dark;
+            Assert.Same(customBrush, window.Background);
+
+            window.WindowChromeMode = LuminaWindowChromeMode.Extended;
+            Assert.Same(customBrush, window.Background);
+
+            window.WindowChromeMode = LuminaWindowChromeMode.Platform;
+            Assert.Same(customBrush, window.Background);
+
+            window.UseWindowGlass = true;
+            Assert.Same(customBrush, window.Background);
+
+            window.UseWindowGlass = false;
+            Assert.Same(customBrush, window.Background);
+
+            window.ClearValue(Window.BackgroundProperty);
+            Assert.Equal(Colors.SteelBlue, ((ISolidColorBrush)window.Background!).Color);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void BoundBackgroundSurvivesMaterialUpdatesAndReceivesNewValues()
+    {
+        var initialBrush = new SolidColorBrush(Colors.MediumSeaGreen);
+        var updatedBrush = new SolidColorBrush(Colors.DarkOrange);
+        var subject = new SimpleBrushObservable(initialBrush);
+        var window = new LuminaWindow
+        {
+            ContentBackground = new SolidColorBrush(Colors.SlateGray)
+        };
+        using var binding = window.Bind(Window.BackgroundProperty, subject);
+
+        window.Show();
+        try
+        {
+            Assert.Same(initialBrush, window.Background);
+
+            window.WindowState = WindowState.Maximized;
+            window.RequestedThemeVariant = ThemeVariant.Dark;
+            window.WindowChromeMode = LuminaWindowChromeMode.Extended;
+            window.RefreshWindowMaterial();
+            Assert.Same(initialBrush, window.Background);
+
+            subject.OnNext(updatedBrush);
+            Assert.Same(updatedBrush, window.Background);
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 
     [AvaloniaFact]
@@ -87,5 +165,30 @@ public sealed class LuminaWindowTests
         Assert.Equal(
             new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent },
             window.TransparencyLevelHint);
+    }
+
+    private sealed class SimpleBrushObservable(IBrush? initial) : IObservable<IBrush?>
+    {
+        private readonly List<IObserver<IBrush?>> _observers = new();
+        private IBrush? _current = initial;
+
+        public IDisposable Subscribe(IObserver<IBrush?> observer)
+        {
+            _observers.Add(observer);
+            observer.OnNext(_current);
+            return new Subscription(this, observer);
+        }
+
+        public void OnNext(IBrush? value)
+        {
+            _current = value;
+            foreach (var observer in _observers.ToArray())
+                observer.OnNext(value);
+        }
+
+        private sealed class Subscription(SimpleBrushObservable owner, IObserver<IBrush?> observer) : IDisposable
+        {
+            public void Dispose() => owner._observers.Remove(observer);
+        }
     }
 }
