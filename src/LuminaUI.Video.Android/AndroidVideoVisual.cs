@@ -5,6 +5,7 @@ using Android.Opengl;
 using Android.Views;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.OpenGL;
@@ -120,8 +121,8 @@ internal sealed class AndroidVideoVisual : Control
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
-        directState.SetCompositor(ElementComposition.GetElementVisual(this)?.Compositor);
         attachedTopLevel = TopLevel.GetTopLevel(this);
+        directState.SetHostContext(ElementComposition.GetElementVisual(this)?.Compositor, attachedTopLevel);
         if (attachedTopLevel is not null)
         {
             renderScaling = attachedTopLevel.RenderScaling > 0 ? attachedTopLevel.RenderScaling : 1;
@@ -263,6 +264,7 @@ internal sealed class AndroidVideoVisual : Control
         private readonly object sync = new();
         private readonly float[] transform = new float[16];
         private Compositor? compositor;
+        private WeakReference<TopLevel>? hostTopLevel;
         private IPlatformGraphicsContext? ownerGraphicsContext;
         private SurfaceTexture? texture;
         private Surface? surface;
@@ -274,10 +276,12 @@ internal sealed class AndroidVideoVisual : Control
         private int videoWidth, videoHeight;
         private float pixelRatio = 1;
 
-        public void SetCompositor(Compositor? targetCompositor)
+        public void SetHostContext(Compositor? targetCompositor, TopLevel? topLevel)
         {
             if (targetCompositor is not null)
                 compositor = targetCompositor;
+            if (topLevel is not null)
+                hostTopLevel = new WeakReference<TopLevel>(topLevel);
         }
 
         public void SetVideoSize(int width, int height, float ratio)
@@ -310,6 +314,7 @@ internal sealed class AndroidVideoVisual : Control
             long oldContextHandle;
             IPlatformGraphicsContext? oldGraphicsContext;
             Compositor? targetCompositor;
+            WeakReference<TopLevel>? targetTopLevel;
             lock (sync)
             {
                 oldSurface = surface;
@@ -319,6 +324,7 @@ internal sealed class AndroidVideoVisual : Control
                 oldContextHandle = ownerGlContextHandle;
                 oldGraphicsContext = ownerGraphicsContext;
                 targetCompositor = compositor;
+                targetTopLevel = hostTopLevel;
                 surface = null;
                 texture = null;
                 listener = null;
@@ -340,12 +346,12 @@ internal sealed class AndroidVideoVisual : Control
                     oldTexture?.Dispose();
                     oldListener?.Dispose();
                     if (oldTextureId != 0 && oldContextHandle != 0)
-                        EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, oldGraphicsContext, targetCompositor);
+                        EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, oldGraphicsContext, targetCompositor, targetTopLevel);
                 });
             }
             else if (oldTextureId != 0 && oldContextHandle != 0)
             {
-                DispatchToUi(() => EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, oldGraphicsContext, targetCompositor));
+                DispatchToUi(() => EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, oldGraphicsContext, targetCompositor, targetTopLevel));
             }
         }
 
@@ -353,7 +359,8 @@ internal sealed class AndroidVideoVisual : Control
             int textureId,
             long contextHandle,
             IPlatformGraphicsContext? graphicsContext,
-            Compositor? targetCompositor)
+            Compositor? targetCompositor,
+            WeakReference<TopLevel>? targetTopLevel)
         {
             if (graphicsContext?.IsLost == true)
             {
@@ -364,36 +371,58 @@ internal sealed class AndroidVideoVisual : Control
             var queue = PendingDeleteByContext.GetOrAdd(contextHandle, _ => new ConcurrentQueue<int>());
             queue.Enqueue(textureId);
 
-            // Deterministically dispatch GL texture deletion on the Avalonia compositor render thread,
-            // using the exact IPlatformGraphicsContext captured from ISkiaSharpApiLease (never GetSharedContext,
-            // which Android EGL does not support), with a 1x1 snapshot fallback if the queue remains non-empty.
+            // Primary path: dispatch GL texture deletion on Avalonia's compositor render thread using the
+            // exact IPlatformGraphicsContext leased from Skia.
+            // Fallback path: if the queue is still non-empty after commit, attach a transient 1x1 no-op
+            // Control to the host TopLevel's OverlayLayer so the very next real Skia render pass drains it.
             var comp = targetCompositor ?? Compositor.TryGetDefaultCompositor();
-            if (comp is null) return;
-
-            var dispatcher = CleanupDispatchers.GetValue(comp, c =>
+            if (comp is not null)
             {
-                var visual = c.CreateCustomVisual(new GlCleanupHandler());
-                visual.Size = new(1, 1);
-                return visual;
-            });
-            dispatcher.SendHandlerMessage(new CleanupRequest(contextHandle, new WeakReference<IPlatformGraphicsContext?>(graphicsContext)));
-            _ = CompleteCleanupIfNeededAsync(comp, dispatcher, contextHandle);
+                var dispatcher = CleanupDispatchers.GetValue(comp, c => c.CreateCustomVisual(new GlCleanupHandler()));
+                dispatcher.SendHandlerMessage(new CleanupRequest(contextHandle, new WeakReference<IPlatformGraphicsContext?>(graphicsContext)));
+                _ = CompleteCleanupViaOverlayIfNeededAsync(comp, contextHandle, targetTopLevel);
+            }
+            else
+            {
+                ScheduleOverlayCleanup(targetTopLevel);
+            }
         }
 
-        private static async Task CompleteCleanupIfNeededAsync(Compositor comp, CompositionCustomVisual dispatcher, long contextHandle)
+        private static async Task CompleteCleanupViaOverlayIfNeededAsync(
+            Compositor comp,
+            long contextHandle,
+            WeakReference<TopLevel>? targetTopLevel)
         {
             try
             {
                 await comp.RequestCommitAsync();
                 if (PendingDeleteByContext.TryGetValue(contextHandle, out var queue) && !queue.IsEmpty)
                 {
-                    using var snapshot = await comp.CreateCompositionVisualSnapshot(dispatcher, 1);
+                    DispatchToUi(() => ScheduleOverlayCleanup(targetTopLevel));
                 }
             }
             catch
             {
                 // Ignore if compositor/context has already been torn down; driver reclaims textures with the context.
             }
+        }
+
+        private static void ScheduleOverlayCleanup(WeakReference<TopLevel>? targetTopLevel)
+        {
+            if (PendingDeleteByContext.IsEmpty || targetTopLevel is null || !targetTopLevel.TryGetTarget(out var topLevel))
+                return;
+
+            var overlay = OverlayLayer.GetOverlayLayer(topLevel);
+            if (overlay is null || overlay.Children.OfType<GlCleanupControl>().Any()) return;
+
+            GlCleanupControl? control = null;
+            control = new GlCleanupControl(() => DispatchToUi(() =>
+            {
+                if (control is not null)
+                    overlay.Children.Remove(control);
+            }));
+            overlay.Children.Add(control);
+            control.InvalidateVisual();
         }
 
         internal static void DrainPendingDeleteTextures(GRContext? grContext)
@@ -459,17 +488,57 @@ internal sealed class AndroidVideoVisual : Control
                 }
                 catch
                 {
-                    // Context may have been lost or unavailable; snapshot fallback or next GL render handles recovery.
+                    // Context may have been lost or unavailable; OverlayLayer fallback or next GL render handles recovery.
                 }
             }
+        }
 
-            public override void OnRender(ImmediateDrawingContext drawingContext)
+        private sealed class GlCleanupControl : Control
+        {
+            private readonly Action onRendered;
+            private int completed;
+
+            public GlCleanupControl(Action onRendered)
             {
-                if (PendingDeleteByContext.IsEmpty) return;
-                var leaseFeature = drawingContext.TryGetFeature<ISkiaSharpApiLeaseFeature>();
-                if (leaseFeature is null) return;
-                using var lease = leaseFeature.Lease();
-                DrainPendingDeleteTextures(lease.GrContext);
+                this.onRendered = onRendered;
+                IsHitTestVisible = false;
+                Focusable = false;
+            }
+
+            protected override Size MeasureOverride(Size availableSize) => new(1, 1);
+
+            public override void Render(DrawingContext context)
+            {
+                context.Custom(new GlCleanupDrawOperation(new Avalonia.Rect(0, 0, 1, 1), () =>
+                {
+                    if (Interlocked.Exchange(ref completed, 1) == 0)
+                        onRendered();
+                }));
+            }
+
+            private sealed class GlCleanupDrawOperation(Avalonia.Rect bounds, Action onRendered) : ICustomDrawOperation
+            {
+                public Avalonia.Rect Bounds { get; } = bounds;
+                public bool Equals(ICustomDrawOperation? other) => false;
+                public bool HitTest(Avalonia.Point p) => false;
+                public void Dispose() { }
+
+                public void Render(ImmediateDrawingContext context)
+                {
+                    try
+                    {
+                        var leaseFeature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+                        if (leaseFeature is not null)
+                        {
+                            using var lease = leaseFeature.Lease();
+                            DrainPendingDeleteTextures(lease.GrContext);
+                        }
+                    }
+                    finally
+                    {
+                        onRendered();
+                    }
+                }
             }
         }
 
