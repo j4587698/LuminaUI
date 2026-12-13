@@ -5,7 +5,6 @@ using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
-using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -43,10 +42,6 @@ public class LuminaWindow : Window
     private readonly DispatcherTimer _showTitleBarTimer;
 
     private bool _fullScreenTitleBarVisible;
-
-    private IDisposable? _defaultBackgroundSetter;
-
-    private IBrush? _appliedDefaultBackground;
 
     private bool _settingInternalContent;
 
@@ -100,7 +95,11 @@ public class LuminaWindow : Window
 
     public static readonly StyledProperty<IBrush?> GlassContentBackgroundProperty = AvaloniaProperty.Register<LuminaWindow, IBrush?>(nameof(GlassContentBackground));
 
+    public static readonly StyledProperty<IBrush?> EffectiveWindowBackgroundProperty = AvaloniaProperty.Register<LuminaWindow, IBrush?>(nameof(EffectiveWindowBackground));
+
     public LuminaTitleBar TitleBar => _titleBar;
+
+    protected override Type StyleKeyOverride => typeof(LuminaWindow);
 
     public object? TitleBarLeftContent
     {
@@ -256,6 +255,12 @@ public class LuminaWindow : Window
     {
         get => GetValue(GlassContentBackgroundProperty);
         set => SetValue(GlassContentBackgroundProperty, value);
+    }
+
+    public IBrush? EffectiveWindowBackground
+    {
+        get => GetValue(EffectiveWindowBackgroundProperty);
+        private set => SetValue(EffectiveWindowBackgroundProperty, value);
     }
 
     public LuminaWindow()
@@ -588,20 +593,12 @@ public class LuminaWindow : Window
 
     private void ApplyDefaultBackground(IBrush? brush)
     {
-        if (_defaultBackgroundSetter is not null && Equals(_appliedDefaultBackground, brush))
-        {
-            return;
-        }
-        _defaultBackgroundSetter?.Dispose();
-        _appliedDefaultBackground = brush;
-        _defaultBackgroundSetter = SetValue(BackgroundProperty, brush, BindingPriority.Template);
+        EffectiveWindowBackground = brush;
     }
 
     private void ClearDefaultBackground()
     {
-        _defaultBackgroundSetter?.Dispose();
-        _defaultBackgroundSetter = null;
-        _appliedDefaultBackground = null;
+        EffectiveWindowBackground = FindBrush("LuminaBackgroundBrush");
     }
 
     private void ApplyDefaultTitle()

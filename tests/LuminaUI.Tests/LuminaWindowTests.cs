@@ -26,15 +26,23 @@ public sealed class LuminaWindowTests
     public void EnablingAndDisablingWindowGlassUpdatesTransparencyPreferences()
     {
         var window = new LuminaWindow();
+        window.Show();
+        try
+        {
+            window.UseWindowGlass = true;
+            Assert.Equal(
+                new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent },
+                window.TransparencyLevelHint);
+            Assert.Equal(Brushes.Transparent, window.Background);
 
-        window.UseWindowGlass = true;
-        Assert.Equal(
-            new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur, WindowTransparencyLevel.Transparent },
-            window.TransparencyLevelHint);
-        Assert.Equal(Brushes.Transparent, window.Background);
-
-        window.UseWindowGlass = false;
-        Assert.Equal(new[] { WindowTransparencyLevel.None }, window.TransparencyLevelHint);
+            window.UseWindowGlass = false;
+            Assert.Equal(new[] { WindowTransparencyLevel.None }, window.TransparencyLevelHint);
+            Assert.NotEqual(Brushes.Transparent, window.Background);
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 
     [AvaloniaFact]
@@ -72,6 +80,75 @@ public sealed class LuminaWindowTests
 
             window.ClearValue(Window.BackgroundProperty);
             Assert.Equal(Colors.SteelBlue, ((ISolidColorBrush)window.Background!).Color);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void StyleBackgroundIsNotOverwrittenByInternalDefaults()
+    {
+        var styleBrush = new SolidColorBrush(Colors.MediumPurple);
+        var style = new Style(x => x.OfType<LuminaWindow>())
+        {
+            Setters = { new Setter(Window.BackgroundProperty, styleBrush) }
+        };
+
+        var appStyles = Application.Current!.Styles;
+        appStyles.Add(style);
+        var window = new LuminaWindow
+        {
+            ContentBackground = new SolidColorBrush(Colors.SteelBlue)
+        };
+        try
+        {
+            window.Show();
+            Assert.Same(styleBrush, window.Background);
+
+            window.WindowState = WindowState.Maximized;
+            Assert.Same(styleBrush, window.Background);
+
+            window.RequestedThemeVariant = ThemeVariant.Dark;
+            Assert.Same(styleBrush, window.Background);
+
+            window.WindowChromeMode = LuminaWindowChromeMode.Extended;
+            Assert.Same(styleBrush, window.Background);
+
+            window.WindowChromeMode = LuminaWindowChromeMode.Platform;
+            Assert.Same(styleBrush, window.Background);
+
+            window.UseWindowGlass = true;
+            Assert.Same(styleBrush, window.Background);
+
+            window.UseWindowGlass = false;
+            window.RefreshWindowMaterial();
+            Assert.Same(styleBrush, window.Background);
+        }
+        finally
+        {
+            window.Close();
+            appStyles.Remove(style);
+        }
+    }
+
+    [AvaloniaFact]
+    public void DefaultOpaqueBackgroundFollowsThemeAndGlassToggle()
+    {
+        var window = new LuminaWindow();
+        window.Show();
+        try
+        {
+            Assert.NotNull(window.Background);
+            Assert.NotEqual(Brushes.Transparent, window.Background);
+
+            window.UseWindowGlass = true;
+            Assert.Equal(Brushes.Transparent, window.Background);
+
+            window.UseWindowGlass = false;
+            Assert.NotNull(window.Background);
+            Assert.NotEqual(Brushes.Transparent, window.Background);
         }
         finally
         {
