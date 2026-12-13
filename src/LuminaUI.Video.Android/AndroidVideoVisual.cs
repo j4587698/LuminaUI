@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Android.Graphics;
 using Android.Opengl;
@@ -251,7 +250,9 @@ internal sealed class AndroidVideoVisual : Control
 
     private sealed class DirectOesState(AndroidVideoVisual host, AndroidVideoPlayer owner)
     {
-        private static readonly ConcurrentDictionary<long, ConcurrentQueue<int>> PendingDeleteByContext = new();
+        private static readonly object PendingDeleteSync = new();
+        private static readonly Dictionary<long, List<int>> PendingDeleteByContext = new();
+        private static int pendingDeleteCount;
         private static readonly ConditionalWeakTable<Compositor, CompositionCustomVisual> CleanupDispatchers = new();
 
         private sealed class CleanupRequest(long contextHandle, WeakReference<IPlatformGraphicsContext?> graphicsContext)
@@ -364,12 +365,11 @@ internal sealed class AndroidVideoVisual : Control
         {
             if (graphicsContext?.IsLost == true)
             {
-                PendingDeleteByContext.TryRemove(contextHandle, out _);
+                RemovePendingContext(contextHandle);
                 return;
             }
 
-            var queue = PendingDeleteByContext.GetOrAdd(contextHandle, _ => new ConcurrentQueue<int>());
-            queue.Enqueue(textureId);
+            EnqueuePendingDelete(contextHandle, textureId);
 
             // Primary path: dispatch GL texture deletion on Avalonia's compositor render thread using the
             // exact IPlatformGraphicsContext leased from Skia.
@@ -388,6 +388,39 @@ internal sealed class AndroidVideoVisual : Control
             }
         }
 
+        private static void EnqueuePendingDelete(long contextHandle, int textureId)
+        {
+            if (textureId == 0 || contextHandle == 0) return;
+            lock (PendingDeleteSync)
+            {
+                if (!PendingDeleteByContext.TryGetValue(contextHandle, out var list))
+                {
+                    list = new List<int>();
+                    PendingDeleteByContext[contextHandle] = list;
+                }
+                list.Add(textureId);
+                Volatile.Write(ref pendingDeleteCount, pendingDeleteCount + 1);
+            }
+        }
+
+        private static void RemovePendingContext(long contextHandle)
+        {
+            lock (PendingDeleteSync)
+            {
+                if (PendingDeleteByContext.Remove(contextHandle, out var list))
+                    Volatile.Write(ref pendingDeleteCount, pendingDeleteCount - list.Count);
+            }
+        }
+
+        private static bool HasPendingForContext(long contextHandle)
+        {
+            if (Volatile.Read(ref pendingDeleteCount) == 0) return false;
+            lock (PendingDeleteSync)
+            {
+                return PendingDeleteByContext.TryGetValue(contextHandle, out var list) && list.Count > 0;
+            }
+        }
+
         private static async Task CompleteCleanupViaOverlayIfNeededAsync(
             Compositor comp,
             long contextHandle,
@@ -396,7 +429,7 @@ internal sealed class AndroidVideoVisual : Control
             try
             {
                 await comp.RequestCommitAsync();
-                if (PendingDeleteByContext.TryGetValue(contextHandle, out var queue) && !queue.IsEmpty)
+                if (HasPendingForContext(contextHandle))
                 {
                     DispatchToUi(() => ScheduleOverlayCleanup(targetTopLevel));
                 }
@@ -409,11 +442,11 @@ internal sealed class AndroidVideoVisual : Control
 
         private static void ScheduleOverlayCleanup(WeakReference<TopLevel>? targetTopLevel)
         {
-            if (PendingDeleteByContext.IsEmpty || targetTopLevel is null || !targetTopLevel.TryGetTarget(out var topLevel))
+            if (Volatile.Read(ref pendingDeleteCount) == 0 || targetTopLevel is null || !targetTopLevel.TryGetTarget(out var topLevel))
                 return;
 
             var overlay = OverlayLayer.GetOverlayLayer(topLevel);
-            if (overlay is null || overlay.Children.OfType<GlCleanupControl>().Any()) return;
+            if (overlay is null || overlay.Children.OfType<GlCleanupControl>().Any(c => !c.HasStarted)) return;
 
             GlCleanupControl? control = null;
             control = new GlCleanupControl(() => DispatchToUi(() =>
@@ -427,27 +460,26 @@ internal sealed class AndroidVideoVisual : Control
 
         internal static void DrainPendingDeleteTextures(GRContext? grContext)
         {
-            if (PendingDeleteByContext.IsEmpty) return;
+            if (Volatile.Read(ref pendingDeleteCount) == 0) return;
             var currentCtx = GetCurrentEglContextHandle();
             if (currentCtx == 0) return;
-            if (!PendingDeleteByContext.TryGetValue(currentCtx, out var queue)) return;
 
-            List<int>? toDelete = null;
-            while (queue.TryDequeue(out var texId))
+            int[]? toDelete = null;
+            lock (PendingDeleteSync)
             {
-                if (texId == 0) continue;
-                toDelete ??= new List<int>();
-                toDelete.Add(texId);
+                if (PendingDeleteByContext.Remove(currentCtx, out var list))
+                {
+                    Volatile.Write(ref pendingDeleteCount, pendingDeleteCount - list.Count);
+                    if (list.Count > 0)
+                        toDelete = list.ToArray();
+                }
             }
 
-            if (toDelete is { Count: > 0 })
+            if (toDelete is { Length: > 0 })
             {
-                GLES20.GlDeleteTextures(toDelete.Count, toDelete.ToArray(), 0);
+                GLES20.GlDeleteTextures(toDelete.Length, toDelete, 0);
                 grContext?.ResetContext();
             }
-
-            if (queue.IsEmpty)
-                PendingDeleteByContext.TryRemove(new KeyValuePair<long, ConcurrentQueue<int>>(currentCtx, queue));
         }
 
         private static long GetCurrentEglContextHandle()
@@ -462,7 +494,7 @@ internal sealed class AndroidVideoVisual : Control
             public override void OnMessage(object message)
             {
                 if (message is not CleanupRequest request) return;
-                if (!PendingDeleteByContext.TryGetValue(request.ContextHandle, out var queue) || queue.IsEmpty) return;
+                if (!HasPendingForContext(request.ContextHandle)) return;
 
                 try
                 {
@@ -477,7 +509,7 @@ internal sealed class AndroidVideoVisual : Control
 
                     if (graphicsContext.IsLost)
                     {
-                        PendingDeleteByContext.TryRemove(request.ContextHandle, out _);
+                        RemovePendingContext(request.ContextHandle);
                         return;
                     }
 
@@ -496,7 +528,10 @@ internal sealed class AndroidVideoVisual : Control
         private sealed class GlCleanupControl : Control
         {
             private readonly Action onRendered;
-            private int completed;
+            private int started;
+            private int removePosted;
+
+            public bool HasStarted => Volatile.Read(ref started) != 0;
 
             public GlCleanupControl(Action onRendered)
             {
@@ -509,14 +544,18 @@ internal sealed class AndroidVideoVisual : Control
 
             public override void Render(DrawingContext context)
             {
-                context.Custom(new GlCleanupDrawOperation(new Avalonia.Rect(0, 0, 1, 1), () =>
-                {
-                    if (Interlocked.Exchange(ref completed, 1) == 0)
-                        onRendered();
-                }));
+                if (HasStarted) return;
+                context.Custom(new GlCleanupDrawOperation(
+                    new Avalonia.Rect(0, 0, 1, 1),
+                    () => { Interlocked.Exchange(ref started, 1); },
+                    () =>
+                    {
+                        if (Interlocked.Exchange(ref removePosted, 1) == 0)
+                            onRendered();
+                    }));
             }
 
-            private sealed class GlCleanupDrawOperation(Avalonia.Rect bounds, Action onRendered) : ICustomDrawOperation
+            private sealed class GlCleanupDrawOperation(Avalonia.Rect bounds, Action markStarted, Action onRendered) : ICustomDrawOperation
             {
                 public Avalonia.Rect Bounds { get; } = bounds;
                 public bool Equals(ICustomDrawOperation? other) => false;
@@ -525,6 +564,7 @@ internal sealed class AndroidVideoVisual : Control
 
                 public void Render(ImmediateDrawingContext context)
                 {
+                    markStarted();
                     try
                     {
                         var leaseFeature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
