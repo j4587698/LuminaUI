@@ -283,6 +283,7 @@ internal sealed class AndroidVideoVisual : Control
             long ownerGlContextHandle,
             IPlatformGraphicsContext? ownerGraphicsContext)
         {
+            private readonly WeakReference<IPlatformGraphicsContext?> ownerGraphicsContextRef = new(ownerGraphicsContext);
             private readonly object gate = new();
             private int activeUsers;
             private int pending;
@@ -297,9 +298,12 @@ internal sealed class AndroidVideoVisual : Control
             public DirectFrameListener Listener { get; } = listener;
             public int TextureId { get; } = textureId;
             public long OwnerGlContextHandle { get; } = ownerGlContextHandle;
-            public IPlatformGraphicsContext? OwnerGraphicsContext { get; } = ownerGraphicsContext;
+            public bool HasTrackedGraphicsContext { get; } = ownerGraphicsContext is not null;
             public long PendingSequence { get; set; }
             public bool IsGlDeleted => Volatile.Read(ref glDeleted) != 0;
+
+            public bool TryGetGraphicsContext(out IPlatformGraphicsContext? context)
+                => ownerGraphicsContextRef.TryGetTarget(out context) && context is not null;
 
             public bool TryMarkPending() => Interlocked.Exchange(ref pending, 1) == 0;
             public bool ConsumePending() => Interlocked.Exchange(ref pending, 0) != 0;
@@ -454,9 +458,11 @@ internal sealed class AndroidVideoVisual : Control
             Compositor? targetCompositor,
             WeakReference<TopLevel>? targetTopLevel)
         {
+            PruneDeadContexts();
+
             var contextHandle = resources.OwnerGlContextHandle;
-            var graphicsContext = resources.OwnerGraphicsContext;
-            if (graphicsContext?.IsLost == true)
+            resources.TryGetGraphicsContext(out var graphicsContext);
+            if (resources.HasTrackedGraphicsContext && (graphicsContext is null || graphicsContext.IsLost))
             {
                 RemovePendingContext(contextHandle);
                 resources.ReleaseNativeObjects();
@@ -476,7 +482,8 @@ internal sealed class AndroidVideoVisual : Control
             // Primary path: dispatch GL texture deletion on Avalonia's compositor render thread using the
             // exact IPlatformGraphicsContext leased from Skia.
             // Fallback path: if the queue is still non-empty after commit, attach a transient 1x1 no-op
-            // Control to the host TopLevel's OverlayLayer so the very next real Skia render pass drains it.
+            // Control to the host TopLevel's OverlayLayer so the very next real Skia render pass drains it,
+            // or bind the live IPlatformGraphicsContext directly on a worker thread if UI/Overlay cannot render.
             var comp = targetCompositor ?? Compositor.TryGetDefaultCompositor();
             if (comp is not null)
             {
@@ -527,43 +534,124 @@ internal sealed class AndroidVideoVisual : Control
             }
         }
 
-        private static void RemovePendingUpTo(long contextHandle, long maxSequence)
+        private static void PruneDeadContexts()
         {
             if (Volatile.Read(ref pendingDeleteCount) == 0) return;
-            List<OesResources>? removed = null;
+            List<OesResources>? toRelease = null;
             lock (PendingDeleteSync)
             {
-                if (PendingDeleteByContext.TryGetValue(contextHandle, out var list))
+                if (PendingDeleteByContext.Count == 0) return;
+                List<long>? deadContexts = null;
+                foreach (var pair in PendingDeleteByContext)
                 {
-                    int writeIndex = 0;
+                    var list = pair.Value;
+                    bool anyTracked = false;
+                    bool anyAlive = false;
                     for (int i = 0; i < list.Count; i++)
                     {
-                        var item = list[i];
-                        if (item.PendingSequence <= maxSequence)
+                        var res = list[i];
+                        if (!res.HasTrackedGraphicsContext)
+                            continue;
+                        anyTracked = true;
+                        if (res.TryGetGraphicsContext(out var gc) && gc is not null && !gc.IsLost)
                         {
-                            removed ??= new List<OesResources>();
-                            removed.Add(item);
-                        }
-                        else
-                        {
-                            list[writeIndex++] = item;
+                            anyAlive = true;
+                            break;
                         }
                     }
 
-                    if (removed is { Count: > 0 })
+                    if (anyTracked && !anyAlive)
                     {
-                        if (writeIndex == 0)
-                            PendingDeleteByContext.Remove(contextHandle);
-                        else
-                            list.RemoveRange(writeIndex, list.Count - writeIndex);
-                        Volatile.Write(ref pendingDeleteCount, pendingDeleteCount - removed.Count);
+                        deadContexts ??= new List<long>();
+                        deadContexts.Add(pair.Key);
+                    }
+                }
+
+                if (deadContexts is not null)
+                {
+                    foreach (var ctx in deadContexts)
+                    {
+                        if (PendingDeleteByContext.Remove(ctx, out var list))
+                        {
+                            Volatile.Write(ref pendingDeleteCount, pendingDeleteCount - list.Count);
+                            toRelease ??= new List<OesResources>();
+                            toRelease.AddRange(list);
+                        }
                     }
                 }
             }
-            if (removed is not null)
+
+            if (toRelease is not null)
             {
-                foreach (var res in removed)
+                foreach (var res in toRelease)
                     res.ReleaseNativeObjects();
+            }
+        }
+
+        private static void DispatchBackgroundContextDrain(long contextHandle, long maxSequence)
+        {
+            if (!HasPendingUpTo(contextHandle, maxSequence))
+                return;
+
+            IPlatformGraphicsContext? graphicsContext = null;
+            bool allTrackedDead = false;
+            lock (PendingDeleteSync)
+            {
+                if (!PendingDeleteByContext.TryGetValue(contextHandle, out var list) || list.Count == 0)
+                    return;
+
+                bool anyTracked = false;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var res = list[i];
+                    if (!res.HasTrackedGraphicsContext)
+                        continue;
+                    anyTracked = true;
+                    if (res.TryGetGraphicsContext(out var candidate) && candidate is not null && !candidate.IsLost)
+                    {
+                        graphicsContext = candidate;
+                        break;
+                    }
+                }
+                allTrackedDead = anyTracked && graphicsContext is null;
+            }
+
+            if (allTrackedDead)
+            {
+                RemovePendingContext(contextHandle);
+                return;
+            }
+
+            if (graphicsContext is null)
+                return;
+
+            var targetContext = graphicsContext;
+            _ = Task.Run(() => TryDrainOnGraphicsContext(contextHandle, targetContext));
+        }
+
+        private static void TryDrainOnGraphicsContext(long contextHandle, IPlatformGraphicsContext graphicsContext)
+        {
+            if (!HasPendingForContext(contextHandle))
+                return;
+
+            if (graphicsContext.IsLost)
+            {
+                RemovePendingContext(contextHandle);
+                return;
+            }
+
+            try
+            {
+                using (graphicsContext.EnsureCurrent())
+                {
+                    if (GetCurrentEglContextHandle() == contextHandle)
+                        DrainPendingDeleteTextures(null);
+                }
+            }
+            catch
+            {
+                if (graphicsContext.IsLost)
+                    RemovePendingContext(contextHandle);
             }
         }
 
@@ -607,7 +695,7 @@ internal sealed class AndroidVideoVisual : Control
             }
             catch
             {
-                // Compositor commit failed; fall through to OverlayLayer cleanup or bounded native release.
+                // Compositor commit failed; fall through to OverlayLayer or direct EGL context drain.
             }
 
             if (HasPendingUpTo(contextHandle, maxSequence))
@@ -618,19 +706,20 @@ internal sealed class AndroidVideoVisual : Control
 
         private static void ScheduleOverlayCleanup(long contextHandle, WeakReference<TopLevel>? targetTopLevel, long maxSequence)
         {
+            PruneDeadContexts();
             if (!HasPendingUpTo(contextHandle, maxSequence))
                 return;
 
             if (targetTopLevel is null || !targetTopLevel.TryGetTarget(out var topLevel))
             {
-                RemovePendingUpTo(contextHandle, maxSequence);
+                DispatchBackgroundContextDrain(contextHandle, maxSequence);
                 return;
             }
 
             var overlay = OverlayLayer.GetOverlayLayer(topLevel);
             if (overlay is null)
             {
-                RemovePendingUpTo(contextHandle, maxSequence);
+                DispatchBackgroundContextDrain(contextHandle, maxSequence);
                 return;
             }
 
@@ -646,9 +735,9 @@ internal sealed class AndroidVideoVisual : Control
             var control = new GlCleanupControl(contextHandle, maxSequence, finishedControl => DispatchToUi(() =>
             {
                 overlay.Children.Remove(finishedControl);
-                // If the render pass ran without draining this context (e.g. EGL context changed or software lease),
-                // release any still-pending native objects so the static queue cannot leak.
-                RemovePendingUpTo(finishedControl.ContextHandle, finishedControl.MaxSequence);
+                // If the Skia pass ran on a different EGL context or without a Skia lease, drain directly on the
+                // owning EGL context (waiting for GPU finish and deleting GL textures) or prune if that context is lost.
+                DispatchBackgroundContextDrain(finishedControl.ContextHandle, finishedControl.MaxSequence);
             }));
             overlay.Children.Add(control);
             control.InvalidateVisual();
@@ -666,7 +755,7 @@ internal sealed class AndroidVideoVisual : Control
                     {
                         if (control.HasStarted) return;
                         overlay.Children.Remove(control);
-                        RemovePendingUpTo(control.ContextHandle, control.MaxSequence);
+                        DispatchBackgroundContextDrain(control.ContextHandle, control.MaxSequence);
                     });
                 }
             }
@@ -679,6 +768,7 @@ internal sealed class AndroidVideoVisual : Control
         internal static void DrainPendingDeleteTextures(GRContext? grContext)
         {
             if (Volatile.Read(ref pendingDeleteCount) == 0) return;
+            PruneDeadContexts();
             var currentCtx = GetCurrentEglContextHandle();
             if (currentCtx == 0) return;
 
@@ -801,7 +891,7 @@ internal sealed class AndroidVideoVisual : Control
             {
                 base.OnDetachedFromVisualTree(e);
                 if (!HasStarted)
-                    RemovePendingUpTo(contextHandle, MaxSequence);
+                    DispatchBackgroundContextDrain(contextHandle, MaxSequence);
             }
 
             public override void Render(DrawingContext context)
