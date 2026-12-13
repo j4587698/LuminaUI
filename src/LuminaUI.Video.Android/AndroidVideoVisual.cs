@@ -252,12 +252,18 @@ internal sealed class AndroidVideoVisual : Control
     {
         private static readonly ConcurrentDictionary<long, ConcurrentQueue<int>> PendingDeleteByContext = new();
         private static readonly ConditionalWeakTable<Compositor, CompositionCustomVisual> CleanupDispatchers = new();
-        private static readonly object CleanupMessage = new();
+
+        private sealed class CleanupRequest(long contextHandle, WeakReference<IPlatformGraphicsContext?> graphicsContext)
+        {
+            public long ContextHandle { get; } = contextHandle;
+            public WeakReference<IPlatformGraphicsContext?> GraphicsContext { get; } = graphicsContext;
+        }
 
         private readonly AndroidVideoVisual host = host;
         private readonly object sync = new();
         private readonly float[] transform = new float[16];
         private Compositor? compositor;
+        private IPlatformGraphicsContext? ownerGraphicsContext;
         private SurfaceTexture? texture;
         private Surface? surface;
         private DirectFrameListener? listener;
@@ -302,6 +308,7 @@ internal sealed class AndroidVideoVisual : Control
             DirectFrameListener? oldListener;
             int oldTextureId;
             long oldContextHandle;
+            IPlatformGraphicsContext? oldGraphicsContext;
             Compositor? targetCompositor;
             lock (sync)
             {
@@ -310,6 +317,7 @@ internal sealed class AndroidVideoVisual : Control
                 oldListener = listener;
                 oldTextureId = textureId;
                 oldContextHandle = ownerGlContextHandle;
+                oldGraphicsContext = ownerGraphicsContext;
                 targetCompositor = compositor;
                 surface = null;
                 texture = null;
@@ -318,6 +326,7 @@ internal sealed class AndroidVideoVisual : Control
                 initialized = false;
                 textureId = 0;
                 ownerGlContextHandle = 0;
+                ownerGraphicsContext = null;
             }
             oldTexture?.SetOnFrameAvailableListener(null);
             if (oldSurface is not null || oldTexture is not null)
@@ -331,27 +340,60 @@ internal sealed class AndroidVideoVisual : Control
                     oldTexture?.Dispose();
                     oldListener?.Dispose();
                     if (oldTextureId != 0 && oldContextHandle != 0)
-                        EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, targetCompositor);
+                        EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, oldGraphicsContext, targetCompositor);
                 });
             }
             else if (oldTextureId != 0 && oldContextHandle != 0)
             {
-                DispatchToUi(() => EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, targetCompositor));
+                DispatchToUi(() => EnqueueAndScheduleGlDelete(oldTextureId, oldContextHandle, oldGraphicsContext, targetCompositor));
             }
         }
 
-        private static void EnqueueAndScheduleGlDelete(int textureId, long contextHandle, Compositor? targetCompositor)
+        private static void EnqueueAndScheduleGlDelete(
+            int textureId,
+            long contextHandle,
+            IPlatformGraphicsContext? graphicsContext,
+            Compositor? targetCompositor)
         {
+            if (graphicsContext?.IsLost == true)
+            {
+                PendingDeleteByContext.TryRemove(contextHandle, out _);
+                return;
+            }
+
             var queue = PendingDeleteByContext.GetOrAdd(contextHandle, _ => new ConcurrentQueue<int>());
             queue.Enqueue(textureId);
 
             // Deterministically dispatch GL texture deletion on the Avalonia compositor render thread,
-            // even when this is the last video visual being detached/disposed.
+            // using the exact IPlatformGraphicsContext captured from ISkiaSharpApiLease (never GetSharedContext,
+            // which Android EGL does not support), with a 1x1 snapshot fallback if the queue remains non-empty.
             var comp = targetCompositor ?? Compositor.TryGetDefaultCompositor();
             if (comp is null) return;
-            var dispatcher = CleanupDispatchers.GetValue(comp, c => c.CreateCustomVisual(new GlCleanupHandler()));
-            dispatcher.SendHandlerMessage(CleanupMessage);
-            _ = comp.RequestCommitAsync();
+
+            var dispatcher = CleanupDispatchers.GetValue(comp, c =>
+            {
+                var visual = c.CreateCustomVisual(new GlCleanupHandler());
+                visual.Size = new(1, 1);
+                return visual;
+            });
+            dispatcher.SendHandlerMessage(new CleanupRequest(contextHandle, new WeakReference<IPlatformGraphicsContext?>(graphicsContext)));
+            _ = CompleteCleanupIfNeededAsync(comp, dispatcher, contextHandle);
+        }
+
+        private static async Task CompleteCleanupIfNeededAsync(Compositor comp, CompositionCustomVisual dispatcher, long contextHandle)
+        {
+            try
+            {
+                await comp.RequestCommitAsync();
+                if (PendingDeleteByContext.TryGetValue(contextHandle, out var queue) && !queue.IsEmpty)
+                {
+                    using var snapshot = await comp.CreateCompositionVisualSnapshot(dispatcher, 1);
+                }
+            }
+            catch
+            {
+                // Ignore if compositor/context has already been torn down; driver reclaims textures with the context.
+            }
         }
 
         internal static void DrainPendingDeleteTextures(GRContext? grContext)
@@ -374,6 +416,9 @@ internal sealed class AndroidVideoVisual : Control
                 GLES20.GlDeleteTextures(toDelete.Count, toDelete.ToArray(), 0);
                 grContext?.ResetContext();
             }
+
+            if (queue.IsEmpty)
+                PendingDeleteByContext.TryRemove(new KeyValuePair<long, ConcurrentQueue<int>>(currentCtx, queue));
         }
 
         private static long GetCurrentEglContextHandle()
@@ -387,30 +432,44 @@ internal sealed class AndroidVideoVisual : Control
         {
             public override void OnMessage(object message)
             {
-                if (!ReferenceEquals(message, CleanupMessage)) return;
-                if (PendingDeleteByContext.IsEmpty) return;
+                if (message is not CleanupRequest request) return;
+                if (!PendingDeleteByContext.TryGetValue(request.ContextHandle, out var queue) || queue.IsEmpty) return;
 
                 try
                 {
-                    if (GetCurrentEglContextHandle() != 0)
+                    if (GetCurrentEglContextHandle() == request.ContextHandle)
                     {
                         DrainPendingDeleteTextures(null);
                         return;
                     }
 
-                    var graphics = AvaloniaLocator.Current.GetService<IPlatformGraphics>();
-                    var sharedContext = graphics?.GetSharedContext();
-                    if (sharedContext is null) return;
+                    if (!request.GraphicsContext.TryGetTarget(out var graphicsContext) || graphicsContext is null)
+                        return;
 
-                    using (sharedContext.EnsureCurrent())
+                    if (graphicsContext.IsLost)
+                    {
+                        PendingDeleteByContext.TryRemove(request.ContextHandle, out _);
+                        return;
+                    }
+
+                    using (graphicsContext.EnsureCurrent())
                     {
                         DrainPendingDeleteTextures(null);
                     }
                 }
                 catch
                 {
-                    // Context may have already been destroyed; textures are automatically reclaimed with it.
+                    // Context may have been lost or unavailable; snapshot fallback or next GL render handles recovery.
                 }
+            }
+
+            public override void OnRender(ImmediateDrawingContext drawingContext)
+            {
+                if (PendingDeleteByContext.IsEmpty) return;
+                var leaseFeature = drawingContext.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+                if (leaseFeature is null) return;
+                using var lease = leaseFeature.Lease();
+                DrainPendingDeleteTextures(lease.GrContext);
             }
         }
 
@@ -438,7 +497,7 @@ internal sealed class AndroidVideoVisual : Control
 
             if (!initialized)
             {
-                if (!InitializeOnGlThread(grContext))
+                if (!InitializeOnGlThread(lease, grContext))
                 {
                     TriggerFallback();
                     return;
@@ -522,7 +581,7 @@ internal sealed class AndroidVideoVisual : Control
             canvas.Restore();
         }
 
-        private bool InitializeOnGlThread(GRContext grContext)
+        private bool InitializeOnGlThread(ISkiaSharpApiLease lease, GRContext grContext)
         {
             int generatedTextureId = 0;
             try
@@ -533,6 +592,10 @@ internal sealed class AndroidVideoVisual : Control
                     return false;
 
                 var glCtxHandle = GetCurrentEglContextHandle();
+                IPlatformGraphicsContext? graphicsContext = null;
+                using (var platformLease = lease.TryLeasePlatformGraphicsApi())
+                    graphicsContext = platformLease?.Context;
+
                 int[] ids = new int[1];
                 GLES20.GlGenTextures(1, ids, 0);
                 generatedTextureId = ids[0];
@@ -556,6 +619,7 @@ internal sealed class AndroidVideoVisual : Control
                 {
                     textureId = generatedTextureId;
                     ownerGlContextHandle = glCtxHandle;
+                    ownerGraphicsContext = graphicsContext;
                     texture = st;
                     listener = fl;
                     surface = s;
