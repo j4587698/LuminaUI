@@ -259,6 +259,7 @@ internal sealed class AndroidVideoVisual : Control
         private static readonly object PendingDeleteSync = new();
         private static readonly Dictionary<long, List<OesResources>> PendingDeleteByContext = new();
         private static int pendingDeleteCount;
+        private static long nextPendingSequence;
         private static readonly ConditionalWeakTable<Compositor, CompositionCustomVisual> CleanupDispatchers = new();
 
         private sealed class CleanupRequest(long contextHandle, WeakReference<IPlatformGraphicsContext?> graphicsContext)
@@ -297,6 +298,7 @@ internal sealed class AndroidVideoVisual : Control
             public int TextureId { get; } = textureId;
             public long OwnerGlContextHandle { get; } = ownerGlContextHandle;
             public IPlatformGraphicsContext? OwnerGraphicsContext { get; } = ownerGraphicsContext;
+            public long PendingSequence { get; set; }
             public bool IsGlDeleted => Volatile.Read(ref glDeleted) != 0;
 
             public bool TryMarkPending() => Interlocked.Exchange(ref pending, 1) == 0;
@@ -467,7 +469,9 @@ internal sealed class AndroidVideoVisual : Control
                 return;
             }
 
-            EnqueuePendingDelete(resources);
+            var sequence = EnqueuePendingDelete(resources);
+            if (sequence == 0)
+                return;
 
             // Primary path: dispatch GL texture deletion on Avalonia's compositor render thread using the
             // exact IPlatformGraphicsContext leased from Skia.
@@ -478,23 +482,25 @@ internal sealed class AndroidVideoVisual : Control
             {
                 var dispatcher = CleanupDispatchers.GetValue(comp, c => c.CreateCustomVisual(new GlCleanupHandler()));
                 dispatcher.SendHandlerMessage(new CleanupRequest(contextHandle, new WeakReference<IPlatformGraphicsContext?>(graphicsContext)));
-                _ = CompleteCleanupViaOverlayIfNeededAsync(comp, contextHandle, targetTopLevel);
+                _ = CompleteCleanupViaOverlayIfNeededAsync(comp, contextHandle, targetTopLevel, sequence);
             }
             else
             {
-                ScheduleOverlayCleanup(targetTopLevel);
+                ScheduleOverlayCleanup(contextHandle, targetTopLevel, sequence);
             }
         }
 
-        private static void EnqueuePendingDelete(OesResources resources)
+        private static long EnqueuePendingDelete(OesResources resources)
         {
             if (resources.TextureId == 0 || resources.OwnerGlContextHandle == 0)
             {
                 resources.ReleaseNativeObjects();
-                return;
+                return 0;
             }
             lock (PendingDeleteSync)
             {
+                long seq = ++nextPendingSequence;
+                resources.PendingSequence = seq;
                 if (!PendingDeleteByContext.TryGetValue(resources.OwnerGlContextHandle, out var list))
                 {
                     list = new List<OesResources>();
@@ -502,6 +508,7 @@ internal sealed class AndroidVideoVisual : Control
                 }
                 list.Add(resources);
                 Volatile.Write(ref pendingDeleteCount, pendingDeleteCount + 1);
+                return seq;
             }
         }
 
@@ -520,6 +527,46 @@ internal sealed class AndroidVideoVisual : Control
             }
         }
 
+        private static void RemovePendingUpTo(long contextHandle, long maxSequence)
+        {
+            if (Volatile.Read(ref pendingDeleteCount) == 0) return;
+            List<OesResources>? removed = null;
+            lock (PendingDeleteSync)
+            {
+                if (PendingDeleteByContext.TryGetValue(contextHandle, out var list))
+                {
+                    int writeIndex = 0;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var item = list[i];
+                        if (item.PendingSequence <= maxSequence)
+                        {
+                            removed ??= new List<OesResources>();
+                            removed.Add(item);
+                        }
+                        else
+                        {
+                            list[writeIndex++] = item;
+                        }
+                    }
+
+                    if (removed is { Count: > 0 })
+                    {
+                        if (writeIndex == 0)
+                            PendingDeleteByContext.Remove(contextHandle);
+                        else
+                            list.RemoveRange(writeIndex, list.Count - writeIndex);
+                        Volatile.Write(ref pendingDeleteCount, pendingDeleteCount - removed.Count);
+                    }
+                }
+            }
+            if (removed is not null)
+            {
+                foreach (var res in removed)
+                    res.ReleaseNativeObjects();
+            }
+        }
+
         private static bool HasPendingForContext(long contextHandle)
         {
             if (Volatile.Read(ref pendingDeleteCount) == 0) return false;
@@ -529,41 +576,104 @@ internal sealed class AndroidVideoVisual : Control
             }
         }
 
+        private static bool HasPendingUpTo(long contextHandle, long maxSequence)
+        {
+            if (Volatile.Read(ref pendingDeleteCount) == 0) return false;
+            lock (PendingDeleteSync)
+            {
+                if (!PendingDeleteByContext.TryGetValue(contextHandle, out var list))
+                    return false;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].PendingSequence <= maxSequence)
+                        return true;
+                }
+                return false;
+            }
+        }
+
         private static async Task CompleteCleanupViaOverlayIfNeededAsync(
             Compositor comp,
             long contextHandle,
-            WeakReference<TopLevel>? targetTopLevel)
+            WeakReference<TopLevel>? targetTopLevel,
+            long maxSequence)
         {
             try
             {
-                await comp.RequestCommitAsync();
-                if (HasPendingForContext(contextHandle))
+                var commitTask = comp.RequestCommitAsync();
+                var completed = await Task.WhenAny(commitTask, Task.Delay(TimeSpan.FromSeconds(2)));
+                if (completed == commitTask)
+                    await commitTask;
+            }
+            catch
+            {
+                // Compositor commit failed; fall through to OverlayLayer cleanup or bounded native release.
+            }
+
+            if (HasPendingUpTo(contextHandle, maxSequence))
+            {
+                DispatchToUi(() => ScheduleOverlayCleanup(contextHandle, targetTopLevel, maxSequence));
+            }
+        }
+
+        private static void ScheduleOverlayCleanup(long contextHandle, WeakReference<TopLevel>? targetTopLevel, long maxSequence)
+        {
+            if (!HasPendingUpTo(contextHandle, maxSequence))
+                return;
+
+            if (targetTopLevel is null || !targetTopLevel.TryGetTarget(out var topLevel))
+            {
+                RemovePendingUpTo(contextHandle, maxSequence);
+                return;
+            }
+
+            var overlay = OverlayLayer.GetOverlayLayer(topLevel);
+            if (overlay is null)
+            {
+                RemovePendingUpTo(contextHandle, maxSequence);
+                return;
+            }
+
+            var existing = overlay.Children.OfType<GlCleanupControl>()
+                .FirstOrDefault(c => c.ContextHandle == contextHandle && !c.HasStarted);
+            if (existing is not null)
+            {
+                existing.ExtendSequence(maxSequence);
+                existing.InvalidateVisual();
+                return;
+            }
+
+            var control = new GlCleanupControl(contextHandle, maxSequence, finishedControl => DispatchToUi(() =>
+            {
+                overlay.Children.Remove(finishedControl);
+                // If the render pass ran without draining this context (e.g. EGL context changed or software lease),
+                // release any still-pending native objects so the static queue cannot leak.
+                RemovePendingUpTo(finishedControl.ContextHandle, finishedControl.MaxSequence);
+            }));
+            overlay.Children.Add(control);
+            control.InvalidateVisual();
+            _ = ExpireOverlayCleanupIfNotRenderedAsync(overlay, control);
+        }
+
+        private static async Task ExpireOverlayCleanupIfNotRenderedAsync(OverlayLayer overlay, GlCleanupControl control)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2));
+                if (!control.HasStarted)
                 {
-                    DispatchToUi(() => ScheduleOverlayCleanup(targetTopLevel));
+                    DispatchToUi(() =>
+                    {
+                        if (control.HasStarted) return;
+                        overlay.Children.Remove(control);
+                        RemovePendingUpTo(control.ContextHandle, control.MaxSequence);
+                    });
                 }
             }
             catch
             {
-                // Ignore if compositor/context has already been torn down; driver reclaims textures with the context.
+                // Ignore timer/shutdown failures.
             }
-        }
-
-        private static void ScheduleOverlayCleanup(WeakReference<TopLevel>? targetTopLevel)
-        {
-            if (Volatile.Read(ref pendingDeleteCount) == 0 || targetTopLevel is null || !targetTopLevel.TryGetTarget(out var topLevel))
-                return;
-
-            var overlay = OverlayLayer.GetOverlayLayer(topLevel);
-            if (overlay is null || overlay.Children.OfType<GlCleanupControl>().Any(c => !c.HasStarted)) return;
-
-            GlCleanupControl? control = null;
-            control = new GlCleanupControl(() => DispatchToUi(() =>
-            {
-                if (control is not null)
-                    overlay.Children.Remove(control);
-            }));
-            overlay.Children.Add(control);
-            control.InvalidateVisual();
         }
 
         internal static void DrainPendingDeleteTextures(GRContext? grContext)
@@ -656,20 +766,43 @@ internal sealed class AndroidVideoVisual : Control
 
         private sealed class GlCleanupControl : Control
         {
-            private readonly Action onRendered;
+            private readonly long contextHandle;
+            private readonly Action<GlCleanupControl> onFinished;
+            private long maxSequence;
             private int started;
-            private int removePosted;
+            private int finishPosted;
 
+            public long ContextHandle => contextHandle;
             public bool HasStarted => Volatile.Read(ref started) != 0;
+            public long MaxSequence => Volatile.Read(ref maxSequence);
 
-            public GlCleanupControl(Action onRendered)
+            public GlCleanupControl(long contextHandle, long maxSequence, Action<GlCleanupControl> onFinished)
             {
-                this.onRendered = onRendered;
+                this.contextHandle = contextHandle;
+                this.maxSequence = maxSequence;
+                this.onFinished = onFinished;
                 IsHitTestVisible = false;
                 Focusable = false;
             }
 
+            public void ExtendSequence(long sequence)
+            {
+                while (true)
+                {
+                    long current = Volatile.Read(ref maxSequence);
+                    if (sequence <= current) return;
+                    if (Interlocked.CompareExchange(ref maxSequence, sequence, current) == current) return;
+                }
+            }
+
             protected override Size MeasureOverride(Size availableSize) => new(1, 1);
+
+            protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+            {
+                base.OnDetachedFromVisualTree(e);
+                if (!HasStarted)
+                    RemovePendingUpTo(contextHandle, MaxSequence);
+            }
 
             public override void Render(DrawingContext context)
             {
@@ -679,8 +812,8 @@ internal sealed class AndroidVideoVisual : Control
                     () => { Interlocked.Exchange(ref started, 1); },
                     () =>
                     {
-                        if (Interlocked.Exchange(ref removePosted, 1) == 0)
-                            onRendered();
+                        if (Interlocked.Exchange(ref finishPosted, 1) == 0)
+                            onFinished(this);
                     }));
             }
 
@@ -1022,7 +1155,7 @@ internal sealed class AndroidVideoVisual : Control
         private FrameListener? listener;
         private FloatBuffer? vertices;
         private int textureId, program, position, texCoord, matrixUniform;
-        private int active, pending, generation;
+        private int active, generation, glInitialized, resetRequested, stopped;
         private bool hasFrame, hasVideoSize;
         private readonly float[] transform = new float[16];
 
@@ -1030,23 +1163,33 @@ internal sealed class AndroidVideoVisual : Control
 
         public void SetHasVideoSize(bool value)
         {
-            if (hasVideoSize == value) return;
-            hasVideoSize = value;
+            if (Volatile.Read(ref hasVideoSize) == value) return;
+            Volatile.Write(ref hasVideoSize, value);
             RequestNextFrameRendering();
         }
 
         public void ClearFrame()
         {
-            hasFrame = false;
-            Interlocked.Exchange(ref pending, 0);
+            int clearGen = Interlocked.Increment(ref generation);
+            Volatile.Write(ref active, 0);
+            Volatile.Write(ref hasFrame, false);
+            if (Volatile.Read(ref glInitialized) != 0)
+            {
+                Volatile.Write(ref resetRequested, 1);
+                DispatchToUi(() =>
+                {
+                    if (Volatile.Read(ref generation) == clearGen)
+                        owner.SetSurface(null);
+                });
+            }
             RequestNextFrameRendering();
         }
 
         public void Stop()
         {
+            Volatile.Write(ref stopped, 1);
             Interlocked.Increment(ref generation);
             Volatile.Write(ref active, 0);
-            texture?.SetOnFrameAvailableListener(null);
         }
 
         protected override void OnOpenGlInit(GlInterface gl)
@@ -1054,18 +1197,9 @@ internal sealed class AndroidVideoVisual : Control
             try
             {
                 DirectOesState.DrainPendingDeleteTextures(null);
-                int[] ids = new int[1];
-                GLES20.GlGenTextures(1, ids, 0);
-                textureId = ids[0];
-                GLES20.GlBindTexture(ExternalTexture, textureId);
-                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMinFilter, GLES20.GlLinear);
-                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMagFilter, GLES20.GlLinear);
-                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapS, GLES20.GlClampToEdge);
-                GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapT, GLES20.GlClampToEdge);
-                texture = new SurfaceTexture(textureId);
-                listener = new FrameListener(this);
-                texture.SetOnFrameAvailableListener(listener);
-                surface = new Surface(texture);
+                if (Volatile.Read(ref stopped) != 0)
+                    return;
+
                 program = BuildProgram();
                 position = GLES20.GlGetAttribLocation(program, "position");
                 texCoord = GLES20.GlGetAttribLocation(program, "texCoord");
@@ -1074,14 +1208,9 @@ internal sealed class AndroidVideoVisual : Control
                 vertices = ByteBuffer.AllocateDirect(data.Length * 4)!.Order(ByteOrder.NativeOrder()!)!.AsFloatBuffer()!;
                 vertices.Put(data);
                 vertices.Position(0);
-                Volatile.Write(ref active, 1);
-                int current = Interlocked.Increment(ref generation);
-                var readySurface = surface;
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (Volatile.Read(ref active) != 0 && current == Volatile.Read(ref generation))
-                        owner.SetSurface(readySurface, "GPU (OpenGL ES SurfaceTexture)");
-                });
+                Interlocked.Exchange(ref resetRequested, 0);
+                CreateSurfaceOnGlThread();
+                Volatile.Write(ref glInitialized, 1);
             }
             catch (Exception ex)
             {
@@ -1090,17 +1219,88 @@ internal sealed class AndroidVideoVisual : Control
             }
         }
 
+        private void CreateSurfaceOnGlThread()
+        {
+            if (Volatile.Read(ref stopped) != 0)
+                return;
+
+            int[] ids = new int[1];
+            GLES20.GlGenTextures(1, ids, 0);
+            textureId = ids[0];
+            if (textureId == 0)
+                throw new InvalidOperationException("Could not allocate OpenGL ES external video texture.");
+
+            GLES20.GlBindTexture(ExternalTexture, textureId);
+            GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMinFilter, GLES20.GlLinear);
+            GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureMagFilter, GLES20.GlLinear);
+            GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapS, GLES20.GlClampToEdge);
+            GLES20.GlTexParameteri(ExternalTexture, GLES20.GlTextureWrapT, GLES20.GlClampToEdge);
+            GLES20.GlBindTexture(ExternalTexture, 0);
+
+            int current = Interlocked.Increment(ref generation);
+            var st = new SurfaceTexture(textureId);
+            var fl = new FrameListener(this, current);
+            st.SetOnFrameAvailableListener(fl);
+            var s = new Surface(st);
+
+            if (Volatile.Read(ref stopped) != 0)
+            {
+                try { st.SetOnFrameAvailableListener(null); } catch { }
+                try { s.Release(); } catch { }
+                try { st.Release(); } catch { }
+                try { s.Dispose(); } catch { }
+                try { st.Dispose(); } catch { }
+                try { fl.Dispose(); } catch { }
+                GLES20.GlDeleteTextures(1, [textureId], 0);
+                textureId = 0;
+                return;
+            }
+
+            texture = st;
+            listener = fl;
+            surface = s;
+            Volatile.Write(ref hasFrame, false);
+            Volatile.Write(ref active, 1);
+            var readySurface = surface;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (Volatile.Read(ref active) != 0 && current == Volatile.Read(ref generation))
+                    owner.SetSurface(readySurface, "GPU (OpenGL ES SurfaceTexture)");
+            });
+        }
+
+        private void RecreateSurfaceOnGlThread()
+        {
+            try { GLES20.GlFinish(); } catch { }
+            var oldSurface = surface;
+            var oldTexture = texture;
+            var oldListener = listener;
+            var oldTextureId = textureId;
+            surface = null;
+            texture = null;
+            listener = null;
+            textureId = 0;
+            Volatile.Write(ref hasFrame, false);
+
+            try { oldTexture?.SetOnFrameAvailableListener(null); } catch { }
+            try { oldSurface?.Release(); } catch { }
+            try { oldTexture?.Release(); } catch { }
+            try { oldSurface?.Dispose(); } catch { }
+            try { oldTexture?.Dispose(); } catch { }
+            try { oldListener?.Dispose(); } catch { }
+            if (oldTextureId != 0)
+                GLES20.GlDeleteTextures(1, [oldTextureId], 0);
+
+            CreateSurfaceOnGlThread();
+        }
+
         protected override void OnOpenGlRender(GlInterface gl, int fb)
         {
-            if (texture is null || vertices is null || program == 0) return;
+            if (vertices is null || program == 0) return;
             try
             {
-                if (Interlocked.Exchange(ref pending, 0) != 0)
-                {
-                    texture.UpdateTexImage();
-                    texture.GetTransformMatrix(transform);
-                    hasFrame = true;
-                }
+                if (Interlocked.Exchange(ref resetRequested, 0) != 0)
+                    RecreateSurfaceOnGlThread();
 
                 GLES20.GlBindFramebuffer(GLES20.GlFramebuffer, fb);
                 var scaling = RenderScaling > 0 ? RenderScaling : 1;
@@ -1114,7 +1314,20 @@ internal sealed class AndroidVideoVisual : Control
                 GLES20.GlDisable(GlCullFaceCap);
                 GLES20.GlClearColor(0, 0, 0, 1);
                 GLES20.GlClear(GLES20.GlColorBufferBit);
-                if (!hasFrame || !hasVideoSize) return;
+
+                if (texture is null || listener is null || textureId == 0) return;
+
+                int renderGen = Volatile.Read(ref generation);
+                if (listener.ConsumePending())
+                {
+                    texture.UpdateTexImage();
+                    texture.GetTransformMatrix(transform);
+                    if (Volatile.Read(ref generation) == renderGen)
+                        Volatile.Write(ref hasFrame, true);
+                }
+
+                if (!Volatile.Read(ref hasFrame) || !Volatile.Read(ref hasVideoSize) || Volatile.Read(ref generation) != renderGen)
+                    return;
 
                 GLES20.GlUseProgram(program);
                 GLES20.GlActiveTexture(GLES20.GlTexture0);
@@ -1150,6 +1363,8 @@ internal sealed class AndroidVideoVisual : Control
         private void Cleanup(bool deleteGl)
         {
             Stop();
+            Volatile.Write(ref glInitialized, 0);
+            int cleanupGen = Volatile.Read(ref generation);
             var oldSurface = surface;
             var oldTexture = texture;
             var oldListener = listener;
@@ -1158,9 +1373,10 @@ internal sealed class AndroidVideoVisual : Control
             texture = null;
             listener = null;
             vertices = null;
-            hasFrame = false;
+            Volatile.Write(ref hasFrame, false);
             if (deleteGl)
             {
+                try { GLES20.GlFinish(); } catch { }
                 if (program != 0) GLES20.GlDeleteProgram(program);
                 if (textureId != 0) GLES20.GlDeleteTextures(1, [textureId], 0);
             }
@@ -1168,13 +1384,14 @@ internal sealed class AndroidVideoVisual : Control
 
             DispatchToUi(() =>
             {
-                owner.SetSurface(null);
-                oldSurface?.Release();
-                oldTexture?.Release();
-                oldSurface?.Dispose();
-                oldTexture?.Dispose();
-                oldListener?.Dispose();
-                oldVertices?.Dispose();
+                if (Volatile.Read(ref generation) == cleanupGen)
+                    owner.SetSurface(null);
+                try { oldSurface?.Release(); } catch { }
+                try { oldTexture?.Release(); } catch { }
+                try { oldSurface?.Dispose(); } catch { }
+                try { oldTexture?.Dispose(); } catch { }
+                try { oldListener?.Dispose(); } catch { }
+                try { oldVertices?.Dispose(); } catch { }
             });
         }
 
@@ -1223,16 +1440,20 @@ internal sealed class AndroidVideoVisual : Control
             }
         }
 
-        private sealed class FrameListener(AndroidVideoSurface owner) : Java.Lang.Object, SurfaceTexture.IOnFrameAvailableListener
+        private sealed class FrameListener(AndroidVideoSurface owner, int boundGeneration) : Java.Lang.Object, SurfaceTexture.IOnFrameAvailableListener
         {
+            private int pending;
+
+            public bool ConsumePending() => Interlocked.Exchange(ref pending, 0) != 0;
+
             public void OnFrameAvailable(SurfaceTexture? surfaceTexture)
             {
-                if (Volatile.Read(ref owner.active) == 0) return;
-                if (Interlocked.Exchange(ref owner.pending, 1) != 0) return;
-                int current = Volatile.Read(ref owner.generation);
+                if (Volatile.Read(ref owner.active) == 0 || Volatile.Read(ref owner.generation) != boundGeneration)
+                    return;
+                if (Interlocked.Exchange(ref pending, 1) != 0) return;
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (Volatile.Read(ref owner.active) != 0 && current == Volatile.Read(ref owner.generation))
+                    if (Volatile.Read(ref owner.active) != 0 && Volatile.Read(ref owner.generation) == boundGeneration)
                         owner.RequestNextFrameRendering();
                 });
             }
