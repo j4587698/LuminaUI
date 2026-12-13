@@ -12,7 +12,6 @@
                      WindowStartupLocation="CenterScreen"
                      WindowChromeMode="Extended"
                      ExtendedSystemButtonMode="Auto"
-                     UseWindowGlass="True"
                      ShowPinButton="True"
                      ShowFullScreenButton="True"
                      Icon="avares://LuminaUI.Demo/Assets/logo.png">

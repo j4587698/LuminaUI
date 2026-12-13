@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Reflection;
 using Avalonia;
@@ -15,6 +16,18 @@ namespace LuminaUI.Controls;
 public class LuminaWindow : Window
 {
     private const string AvaloniaDefaultApplicationName = "Avalonia Application";
+
+    private static readonly WindowTransparencyLevel[] OpaqueTransparencyLevels =
+    {
+        WindowTransparencyLevel.None
+    };
+
+    private static readonly WindowTransparencyLevel[] GlassTransparencyLevels =
+    {
+        WindowTransparencyLevel.AcrylicBlur,
+        WindowTransparencyLevel.Blur,
+        WindowTransparencyLevel.Transparent
+    };
 
     private readonly Grid _rootSurface;
 
@@ -68,7 +81,7 @@ public class LuminaWindow : Window
 
     public static readonly StyledProperty<int> FullScreenTitleBarAutoShowDelayProperty = AvaloniaProperty.Register<LuminaWindow, int>(nameof(FullScreenTitleBarAutoShowDelay), 160);
 
-    public static readonly StyledProperty<bool> UseWindowGlassProperty = AvaloniaProperty.Register<LuminaWindow, bool>(nameof(UseWindowGlass), defaultValue: true);
+    public static readonly StyledProperty<bool> UseWindowGlassProperty = AvaloniaProperty.Register<LuminaWindow, bool>(nameof(UseWindowGlass), defaultValue: false);
 
     public static readonly StyledProperty<bool> IsWindowGlassEnabledProperty = AvaloniaProperty.Register<LuminaWindow, bool>(nameof(IsWindowGlassEnabled), defaultValue: false);
 
@@ -377,7 +390,12 @@ public class LuminaWindow : Window
         {
             _overlayHost.Content = change.GetNewValue<object>();
         }
-        else if (change.Property == UseWindowGlassProperty || change.Property == ContentBackgroundProperty || change.Property == GlassContentBackgroundProperty)
+        else if (change.Property == UseWindowGlassProperty)
+        {
+            ApplyChromeDefaults();
+            UpdateWindowMaterial();
+        }
+        else if (change.Property == ContentBackgroundProperty || change.Property == GlassContentBackgroundProperty)
         {
             UpdateWindowMaterial();
         }
@@ -493,16 +511,22 @@ public class LuminaWindow : Window
         if (IsInternalChromeReady())
         {
             bool glassEnabled = (IsWindowGlassEnabled = UseWindowGlass && SupportsHardwareBlur(ActualTransparencyLevel));
-            _rootSurface.Background = glassEnabled ? (GlassContentBackground ?? FindBrush("LuminaWindowGlassBackgroundBrush")) : (ContentBackground ?? FindBrush("LuminaBackgroundBrush"));
+            IBrush? opaqueBackground = ContentBackground ?? FindBrush("LuminaBackgroundBrush");
+            IBrush? glassBackground = GlassContentBackground ?? FindBrush("LuminaWindowGlassBackgroundBrush");
+            _rootSurface.Background = glassEnabled ? glassBackground : opaqueBackground;
+            if (ApplyWindowChromeDefaults && (!UseWindowGlass || WindowChromeMode == LuminaWindowChromeMode.Platform))
+            {
+                Background = opaqueBackground ?? Brushes.Transparent;
+            }
             LuminaTitleBar titleBar = _titleBar;
             object background;
-            if (WindowState != WindowState.FullScreen)
+            if (WindowState != WindowState.FullScreen || !glassEnabled)
             {
-                background = ContentBackground ?? FindBrush("LuminaBackgroundBrush") ?? Brushes.Transparent;
+                background = opaqueBackground ?? Brushes.Transparent;
             }
             else
             {
-                background = GlassContentBackground ?? FindBrush("LuminaWindowGlassBackgroundBrush") ?? ContentBackground ?? FindBrush("LuminaBackgroundBrush") ?? Brushes.Transparent;
+                background = glassBackground ?? opaqueBackground ?? Brushes.Transparent;
             }
             titleBar.Background = (IBrush?)background;
         }
@@ -532,18 +556,24 @@ public class LuminaWindow : Window
                 ExtendClientAreaToDecorationsHint = false;
                 ExtendClientAreaTitleBarHeightHint = -1.0;
                 WindowDecorations = WindowDecorations.Full;
+                if (!TransparencyLevelHint.SequenceEqual(OpaqueTransparencyLevels))
+                {
+                    TransparencyLevelHint = OpaqueTransparencyLevels;
+                }
                 Background = ContentBackground ?? FindBrush("LuminaBackgroundBrush") ?? Brushes.Transparent;
                 return;
             }
             ExtendClientAreaToDecorationsHint = true;
             ExtendClientAreaTitleBarHeightHint = (WindowChromeMode == LuminaWindowChromeMode.Extended && UsesNativeExtendedSystemButtons()) ? (-1.0) : 40.0;
-            TransparencyLevelHint = new[]
+            WindowTransparencyLevel[] transparencyLevels = UseWindowGlass ? GlassTransparencyLevels : OpaqueTransparencyLevels;
+            // Avalonia macOS can select a fallback when the same preference list is reapplied.
+            if (!TransparencyLevelHint.SequenceEqual(transparencyLevels))
             {
-                WindowTransparencyLevel.AcrylicBlur,
-                WindowTransparencyLevel.Blur,
-                WindowTransparencyLevel.Transparent
-            };
-            Background = Brushes.Transparent;
+                TransparencyLevelHint = transparencyLevels;
+            }
+            Background = UseWindowGlass
+                ? Brushes.Transparent
+                : (ContentBackground ?? FindBrush("LuminaBackgroundBrush") ?? Brushes.Transparent);
             WindowDecorations = (WindowChromeMode == LuminaWindowChromeMode.Extended) ? GetExtendedWindowDecorations() : WindowDecorations.None;
         }
     }
