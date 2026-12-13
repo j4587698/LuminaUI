@@ -21,7 +21,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private readonly IExoPlayer player;
     private readonly PlayerListener playerListener;
     private readonly DispatcherTimer timer;
-    private AndroidVideoVisual? visual;
+    private readonly AndroidVisualSessionGate<AndroidVideoVisual> visualGate = new();
     private Uri? source;
     private VideoPlaybackState state;
     private TimeSpan position;
@@ -60,7 +60,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             if (Equals(source, value) && state != VideoPlaybackState.Failed) return;
             player.Stop();
             player.ClearMediaItems();
-            visual?.ClearFrame();
+            visualGate.CurrentVisual?.ClearFrame();
             source = value;
             opened = stopped = ended = false;
             SetPosition(TimeSpan.Zero);
@@ -203,30 +203,33 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     public Control CreateVideoVisual()
     {
         Verify();
-        if (visual is not null) throw new InvalidOperationException("The player already has a video visual.");
+        if (visualGate.CurrentVisual is not null) throw new InvalidOperationException("The player already has a video visual.");
         surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
-        visual = new AndroidVideoVisual(this);
+        var created = new AndroidVideoVisual(this);
+        var visualGen = visualGate.Attach(created);
+        created.BindVisualGeneration(visualGen);
         var size = player.VideoSize;
         if (size is not null && size.Width > 0 && size.Height > 0)
-            visual.SetVideoSize(size.Width, size.Height, size.PixelWidthHeightRatio);
+            created.SetVideoSize(size.Width, size.Height, size.PixelWidthHeightRatio);
         UpdateTimerState();
-        return visual;
+        return created;
     }
 
-    public void SetVideoStretch(Stretch stretch) { Verify(); if (visual is not null) visual.Stretch = stretch; }
+    public void SetVideoStretch(Stretch stretch) { Verify(); if (visualGate.CurrentVisual is { } current) current.Stretch = stretch; }
 
     public void DetachVideoVisual()
     {
-        if (disposed || visual is null) return;
-        visual.Stop();
-        visual = null;
+        if (disposed) return;
+        var oldVisual = visualGate.Detach();
+        if (oldVisual is null) return;
+        oldVisual.Stop();
         player.ClearVideoSurface();
         UpdateTimerState();
     }
 
-    internal void SetSurface(Surface? surface, string? mode = null)
+    internal void SetSurface(AndroidVideoVisual sender, int senderVisualGeneration, Surface? surface, string? mode = null)
     {
-        if (disposed) return;
+        if (!visualGate.IsCurrent(sender, senderVisualGeneration)) return;
         player.SetVideoSurface(surface);
         if (surface is not null)
         {
@@ -243,14 +246,12 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         UpdateTimerState();
     }
 
-    internal void SurfaceFailed(Exception exception)
+    internal void SurfaceFailed(AndroidVideoVisual sender, int senderVisualGeneration, Exception exception)
     {
-        if (!disposed)
-        {
-            surfaceError = exception;
-            player.Pause();
-            Fail(exception.Message, exception, VideoErrorCode.RenderFailed);
-        }
+        if (!visualGate.IsCurrent(sender, senderVisualGeneration)) return;
+        surfaceError = exception;
+        player.Pause();
+        Fail(exception.Message, exception, VideoErrorCode.RenderFailed);
     }
 
     private void SyncPlayerState()
@@ -267,7 +268,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         SetBuffering(Math.Clamp(player.BufferedPercentage / 100.0, 0, 1));
         var size = player.VideoSize;
         if (size is not null && size.Width > 0 && size.Height > 0)
-            visual?.SetVideoSize(size.Width, size.Height, size.PixelWidthHeightRatio);
+            visualGate.CurrentVisual?.SetVideoSize(size.Width, size.Height, size.PixelWidthHeightRatio);
 
         switch (player.PlaybackState)
         {
@@ -299,7 +300,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             return;
         }
 
-        bool waitingForSurface = visual is not null && source is not null && renderingMode == "OpenGL ES (initializing)" && state != VideoPlaybackState.Failed;
+        bool waitingForSurface = visualGate.CurrentVisual is not null && source is not null && renderingMode == "OpenGL ES (initializing)" && state != VideoPlaybackState.Failed;
         bool activePlayback = source is not null && state is VideoPlaybackState.Opening or VideoPlaybackState.Playing;
         if (waitingForSurface || activePlayback)
             timer.Start();
@@ -316,9 +317,9 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
         try
         {
-            if (visual is not null && renderingMode == "OpenGL ES (initializing)" && DateTimeOffset.UtcNow >= surfaceDeadline)
+            if (visualGate.CurrentVisual is { } currentVisual && source is not null && renderingMode == "OpenGL ES (initializing)" && DateTimeOffset.UtcNow >= surfaceDeadline)
             {
-                SurfaceFailed(new InvalidOperationException("The Avalonia OpenGL video surface did not initialize within 15 seconds."));
+                SurfaceFailed(currentVisual, currentVisual.VisualGeneration, new InvalidOperationException("The Avalonia OpenGL video surface did not initialize within 15 seconds."));
                 return;
             }
             if (source is null)
@@ -382,8 +383,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         timer.Tick -= Tick;
         player.RemoveListener(playerListener);
         playerListener.Dispose();
-        visual?.Stop();
-        visual = null;
+        visualGate.DisposeAndDetach()?.Stop();
         player.ClearVideoSurface();
         player.Release();
         player.Dispose();
@@ -401,7 +401,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         public void OnVideoSizeChanged(VideoSize? videoSize)
         {
             if (!owner.disposed && videoSize is { Width: > 0, Height: > 0 })
-                owner.visual?.SetVideoSize(videoSize.Width, videoSize.Height, videoSize.PixelWidthHeightRatio);
+                owner.visualGate.CurrentVisual?.SetVideoSize(videoSize.Width, videoSize.Height, videoSize.PixelWidthHeightRatio);
         }
     }
 }

@@ -14,6 +14,7 @@
   <Project Path="demo/LuminaUI.Video.Demo/LuminaUI.Video.Demo.csproj" />
   <Project Path="tests/LuminaUI.Tests/LuminaUI.Tests.csproj" />
   <Project Path="tests/LuminaUI.Video.Tests/LuminaUI.Video.Tests.csproj" />
+  <Project Path="tests/LuminaUI.Video.Android.Tests/LuminaUI.Video.Android.Tests.csproj" />
   <Project Path="tests/LuminaUI.Video.Linux.Tests/LuminaUI.Video.Linux.Tests.csproj" />
   <Project Path="demo/LuminaUI.Demo/LuminaUI.Demo.csproj" />
   <Project Path="demo/LuminaUI.Demo.Desktop/LuminaUI.Demo.Desktop.csproj" />
