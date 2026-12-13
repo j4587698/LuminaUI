@@ -83,6 +83,8 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                     throw new FileNotFoundException("Video file does not exist.", value.LocalPath);
                 var uri = global::Android.Net.Uri.Parse(value.AbsoluteUri)
                     ?? throw new ArgumentException("Invalid video URI.");
+                if (renderingMode == "OpenGL ES (initializing)")
+                    surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
                 player.SetMediaItem(MediaItem.FromUri(uri));
                 SetState(VideoPlaybackState.Opening);
                 player.Prepare();
@@ -297,7 +299,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             return;
         }
 
-        bool waitingForSurface = visual is not null && renderingMode == "OpenGL ES (initializing)" && state != VideoPlaybackState.Failed;
+        bool waitingForSurface = visual is not null && source is not null && renderingMode == "OpenGL ES (initializing)" && state != VideoPlaybackState.Failed;
         bool activePlayback = source is not null && state is VideoPlaybackState.Opening or VideoPlaybackState.Playing;
         if (waitingForSurface || activePlayback)
             timer.Start();
