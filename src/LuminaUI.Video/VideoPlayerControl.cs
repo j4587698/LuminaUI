@@ -707,6 +707,11 @@ public class VideoPlayerControl : TemplatedControl
             errorMessage = null;
         if (toolbar is { IsVisible: false } && e.PropertyName is nameof(IVideoPlayer.Position) or nameof(IVideoPlayer.BufferingProgress))
             return;
+        if (e.PropertyName == nameof(IVideoPlayer.Position))
+        {
+            RefreshPosition();
+            return;
+        }
         RefreshControls();
         if (e.PropertyName is null or "" or nameof(IVideoPlayer.State)) RevealControls();
     }
@@ -870,9 +875,6 @@ public class VideoPlayerControl : TemplatedControl
         if (volumeSlider is not null)
             volumeSlider.IsEnabled = player is not null;
 
-        SetPositionText(seeking && seekSlider is not null && player?.Duration is { } previewDuration
-            ? TimeSpan.FromSeconds(previewDuration.TotalSeconds * seekSlider.Value)
-            : player?.Position ?? TimeSpan.Zero);
         SetDurationText(player?.Duration);
 
         if (statusText is not null)
@@ -895,12 +897,28 @@ public class VideoPlayerControl : TemplatedControl
                     ? Math.Clamp(5.0 / stepDuration.TotalSeconds, 0.0005, 0.1)
                     : 0.01;
                 seekSlider.BufferedValue = Math.Clamp(player?.BufferingProgress ?? 0, 0, 1);
-                if (!seeking)
-                    seekSlider.Value = player?.Duration is { TotalSeconds: > 0 } d
-                        ? Math.Clamp(player.Position.TotalSeconds / d.TotalSeconds, 0, 1) : 0;
             }
             if (volumeSlider is not null)
                 volumeSlider.Value = player?.Volume ?? 1;
+        }
+        finally { updating = false; }
+
+        RefreshPosition();
+    }
+
+    private void RefreshPosition()
+    {
+        var player = Player;
+        SetPositionText(seeking && seekSlider is not null && player?.Duration is { } previewDuration
+            ? TimeSpan.FromSeconds(previewDuration.TotalSeconds * seekSlider.Value)
+            : player?.Position ?? TimeSpan.Zero);
+        if (seeking || seekSlider is null) return;
+
+        updating = true;
+        try
+        {
+            seekSlider.Value = player?.Duration is { TotalSeconds: > 0 } d
+                ? Math.Clamp(player.Position.TotalSeconds / d.TotalSeconds, 0, 1) : 0;
         }
         finally { updating = false; }
     }
