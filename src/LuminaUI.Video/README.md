@@ -7,18 +7,11 @@ Independent Avalonia video control with Windows, Android, Linux, macOS and iOS b
 Requires .NET 11 SDK. Windows playback additionally requires Windows 10 19041 or newer, a working Direct3D 11 hardware device, and the codecs installed on the machine. Apple targets require the matching .NET iOS/macOS workload and Xcode. From the repository root:
 
 ```powershell
-dotnet build demo\LuminaUI.Video.Demo\LuminaUI.Video.Demo.csproj
-dotnet run --project demo\LuminaUI.Video.Demo\LuminaUI.Video.Demo.csproj
+dotnet run --project demo\LuminaUI.Demo.Desktop\LuminaUI.Demo.Desktop.csproj
 dotnet test tests\LuminaUI.Video.Tests\LuminaUI.Video.Tests.csproj
 ```
 
-Choose a local file with **Open file**, or use **Open link** to enter an absolute HTTP/HTTPS URL or file path. The example uses `VideoPlayerControl` for the floating playback controls. Its fullscreen button and F11 toggle fullscreen; Escape exits it. A small public CC0 sample is [MDN flower.mp4](https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4); no media is bundled.
-
-The existing LuminaUI desktop demo also includes the player under **Components → Video Player**:
-
-```powershell
-dotnet run --project demo\LuminaUI.Demo.Desktop\LuminaUI.Demo.Desktop.csproj
-```
+Open **Components → Video Player** in the LuminaUI desktop demo, then browse for a local file or enter an absolute HTTP/HTTPS URL or file path. The page uses `VideoPlayerControl` for the floating playback controls; its fullscreen button and F11 toggle fullscreen, and Escape exits it. A small public CC0 sample is [MDN flower.mp4](https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4); no media is bundled.
 
 The Android demo can be built with the .NET Android workload and deployed to an Android 7.0/API 24 or later device:
 
