@@ -61,8 +61,11 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private bool stopped;
     private bool nv12Unsupported;
     private bool metalUnavailable;
+    private string? metalFallbackReason;
     private bool hasTopLevel;
     private bool restartingForLoop;
+    private bool restartingFromEnded;
+    private int pendingSeekCount;
     private int generation;
     private int seekGeneration;
 
@@ -109,6 +112,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             Notify();
             Notify(nameof(CanPause));
             Notify(nameof(CanSeek));
+            if (disposed) return;
             if (value is null)
             {
                 SetState(VideoPlaybackState.Empty);
@@ -222,10 +226,14 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         VerifySource();
         ConfigureAudioSessionIfNeeded();
 
+        if (restartingFromEnded || restartingForLoop)
+            return;
+
         if (state == VideoPlaybackState.Ended)
         {
             stopped = false;
             ended = false;
+            restartingFromEnded = true;
             SetPosition(TimeSpan.Zero);
             SetState(VideoPlaybackState.Paused);
             SeekTo(TimeSpan.Zero, resumePlayback: true);
@@ -242,9 +250,12 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     public void Pause()
     {
         VerifySource();
+        Interlocked.Increment(ref seekGeneration);
+        pendingSeekCount = 0;
+        restartingForLoop = false;
+        restartingFromEnded = false;
         player!.Pause();
         stopped = false;
-        restartingForLoop = false;
         SyncPlaybackState();
         UpdateLoops();
     }
@@ -257,6 +268,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         stopped = true;
         ended = false;
         restartingForLoop = false;
+        restartingFromEnded = false;
         SetPosition(TimeSpan.Zero);
         SetState(VideoPlaybackState.Stopped);
         UpdateLoops();
@@ -272,8 +284,10 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             throw new ArgumentOutOfRangeException(nameof(value));
         stopped = false;
         ended = false;
+        restartingForLoop = false;
+        restartingFromEnded = false;
         SetPosition(value);
-        if (state == VideoPlaybackState.Ended) SetState(VideoPlaybackState.Paused);
+        if (state is VideoPlaybackState.Ended or VideoPlaybackState.Stopped) SetState(VideoPlaybackState.Paused);
         SeekTo(value);
     }
 
@@ -281,7 +295,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     {
         Verify();
         if (visual is not null) throw new InvalidOperationException("The player already has a video visual.");
-        visual = new AppleVideoVisual(this);
+        visual = new AppleVideoVisual(this, startInFallback: forceCpu || metalUnavailable);
         hasTopLevel = visual.HasTopLevel;
 
         if (!forceCpu && !metalUnavailable)
@@ -289,6 +303,16 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             var desiredMode = (preferBgra || nv12Unsupported) ? OutputMode.MetalBgra : OutputMode.MetalNv12;
             SwitchOutputMode(desiredMode);
             SetRenderingMode("GPU (initializing Skia Metal)");
+        }
+        else if (forceCpu)
+        {
+            SetRenderingMode("CPU (forced)");
+        }
+        else
+        {
+            SetRenderingMode(string.IsNullOrWhiteSpace(metalFallbackReason)
+                ? "CPU fallback"
+                : $"CPU fallback: {metalFallbackReason}");
         }
 
         UpdateLoops();
@@ -310,7 +334,11 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (!disposed)
         {
             SwitchOutputMode(OutputMode.CpuBgra);
-            SetRenderingMode(forceCpu ? "CPU (forced)" : "CPU (no video visual attached)");
+            SetRenderingMode(forceCpu
+                ? "CPU (forced)"
+                : metalUnavailable
+                    ? (string.IsNullOrWhiteSpace(metalFallbackReason) ? "CPU fallback" : $"CPU fallback: {metalFallbackReason}")
+                    : "CPU (no video visual attached)");
             UpdateLoops();
         }
     }
@@ -321,7 +349,11 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         hasTopLevel = attached;
         UpdateLoops();
         if (attached)
+        {
             RequestFrameNotification();
+            if (opened && state != VideoPlaybackState.Failed)
+                PullFrame(useHostTime: false);
+        }
     }
 
     internal void OnMetalModeActive(AppleVideoVisual sender, string mode)
@@ -343,6 +375,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     {
         if (disposed || !ReferenceEquals(visual, sender) || metalUnavailable) return;
         metalUnavailable = true;
+        metalFallbackReason = reason;
         SwitchOutputMode(OutputMode.CpuBgra);
         SetRenderingMode($"CPU fallback: {reason}");
         PullFrame(useHostTime: false);
@@ -523,7 +556,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         UpdatePosition();
         UpdateBufferingProgress();
 
-        if (!ended && !restartingForLoop)
+        if (!ended && !restartingForLoop && !restartingFromEnded)
         {
             if (player.TimeControlStatus == AVPlayerTimeControlStatus.WaitingToPlayAtSpecifiedRate)
                 SetState(VideoPlaybackState.Opening);
@@ -545,7 +578,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
     private void UpdatePosition()
     {
-        if (item is null) return;
+        if (item is null || stopped || ended || restartingForLoop || restartingFromEnded || pendingSeekCount > 0) return;
         var currentTime = item.CurrentTime;
         if (currentTime.IsNumeric && currentTime.Seconds >= 0)
             SetPosition(TimeSpan.FromSeconds(currentTime.Seconds));
@@ -653,7 +686,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             UpdatePosition();
             UpdateBufferingProgress();
 
-            if (!ended && !restartingForLoop)
+            if (!ended && !restartingForLoop && !restartingFromEnded)
             {
                 if (player.TimeControlStatus == AVPlayerTimeControlStatus.WaitingToPlayAtSpecifiedRate)
                     SetState(VideoPlaybackState.Opening);
@@ -687,45 +720,52 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
     private void PullFrame(bool useHostTime)
     {
-        if (disposed || item is null || output is null || item.Status != AVPlayerItemStatus.ReadyToPlay)
+        if (disposed || item is null || output is null || state == VideoPlaybackState.Failed || item.Status != AVPlayerItemStatus.ReadyToPlay)
             return;
 
-        CMTime queryTime = CMTime.Invalid;
-        if (useHostTime)
-            queryTime = output.GetItemTime(CAAnimation.CurrentMediaTime());
-        if (!queryTime.IsNumeric || queryTime.IsInvalid)
-            queryTime = item.CurrentTime;
-        if (!queryTime.IsNumeric || queryTime.IsInvalid)
-            return;
-
-        if (!output.HasNewPixelBufferForItemTime(queryTime))
-            return;
-
-        var presentationTime = CMTime.Invalid;
-        var pixelBuffer = output.CopyPixelBuffer(queryTime, ref presentationTime);
-        if (pixelBuffer is null)
-            return;
-
-        if (outputMode != OutputMode.CpuBgra && visual is not null)
+        try
         {
-            // Keep display aspect ratio when orientation matches encoded frame dimensions.
-            double effW = pixelBuffer.Width;
-            double effH = pixelBuffer.Height;
-            if (displayWidth > 0 && displayHeight > 0)
+            CMTime queryTime = CMTime.Invalid;
+            if (useHostTime)
+                queryTime = output.GetItemTime(CAAnimation.CurrentMediaTime());
+            if (!queryTime.IsNumeric || queryTime.IsInvalid)
+                queryTime = item.CurrentTime;
+            if (!queryTime.IsNumeric || queryTime.IsInvalid)
+                return;
+
+            if (!output.HasNewPixelBufferForItemTime(queryTime))
+                return;
+
+            var presentationTime = CMTime.Invalid;
+            var pixelBuffer = output.CopyPixelBuffer(queryTime, ref presentationTime);
+            if (pixelBuffer is null)
+                return;
+
+            if (outputMode != OutputMode.CpuBgra && visual is not null)
             {
-                bool encodedLandscape = effW >= effH;
-                bool displayLandscape = displayWidth >= displayHeight;
-                if (encodedLandscape == displayLandscape)
+                // Keep display aspect ratio when orientation matches encoded frame dimensions.
+                double effW = pixelBuffer.Width;
+                double effH = pixelBuffer.Height;
+                if (displayWidth > 0 && displayHeight > 0)
                 {
-                    effW = displayWidth;
-                    effH = displayHeight;
+                    bool encodedLandscape = effW >= effH;
+                    bool displayLandscape = displayWidth >= displayHeight;
+                    if (encodedLandscape == displayLandscape)
+                    {
+                        effW = displayWidth;
+                        effH = displayHeight;
+                    }
                 }
+                visual.SubmitFrame(pixelBuffer, effW, effH);
             }
-            visual.SubmitFrame(pixelBuffer, effW, effH);
+            else
+            {
+                UpdateBitmap(pixelBuffer);
+            }
         }
-        else
+        catch (Exception ex)
         {
-            UpdateBitmap(pixelBuffer);
+            Fail("Apple video frame presentation failed.", ex, VideoErrorCode.RenderFailed);
         }
     }
 
@@ -752,8 +792,10 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
                 if (bitmap is null || bitmap.PixelSize.Width != width || bitmap.PixelSize.Height != height)
                 {
-                    bitmap?.Dispose();
-                    bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+                    var nextBitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+                    var oldBitmap = bitmap;
+                    bitmap = nextBitmap;
+                    oldBitmap?.Dispose();
                     allocated = true;
                 }
 
@@ -788,6 +830,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         var current = player;
         var currentGeneration = generation;
         var currentSeek = Interlocked.Increment(ref seekGeneration);
+        pendingSeekCount++;
         var target = CMTime.FromSeconds(value.TotalSeconds, 600);
         _ = SeekAsync(current, currentGeneration, currentSeek, target, value, resumePlayback);
     }
@@ -805,10 +848,13 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             var completed = await current.SeekAsync(target, CMTime.Zero, CMTime.Zero).ConfigureAwait(false);
             Dispatcher.UIThread.Post(() =>
             {
-                if (disposed || generation != currentGeneration || currentSeek != Volatile.Read(ref seekGeneration)) return;
+                if (disposed || generation != currentGeneration || currentSeek != Volatile.Read(ref seekGeneration) || state == VideoPlaybackState.Failed)
+                    return;
+                pendingSeekCount = 0;
                 if (!completed)
                 {
                     restartingForLoop = false;
+                    restartingFromEnded = false;
                     if (resumePlayback)
                     {
                         Fail("Apple media playback could not restart from the beginning.", null, VideoErrorCode.Unknown);
@@ -820,8 +866,11 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 PullFrame(useHostTime: false);
                 if (resumePlayback)
                 {
-                    StartPlayback(current);
+                    ended = false;
+                    stopped = false;
                     restartingForLoop = false;
+                    restartingFromEnded = false;
+                    StartPlayback(current);
                     SyncPlaybackState();
                     UpdateLoops();
                 }
@@ -831,8 +880,12 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             Dispatcher.UIThread.Post(() =>
             {
-                if (!disposed && generation == currentGeneration && currentSeek == Volatile.Read(ref seekGeneration))
-                    Fail("Apple media playback could not seek to the requested position.", ex, VideoErrorCode.Unknown);
+                if (disposed || generation != currentGeneration || currentSeek != Volatile.Read(ref seekGeneration) || state == VideoPlaybackState.Failed)
+                    return;
+                pendingSeekCount = 0;
+                restartingForLoop = false;
+                restartingFromEnded = false;
+                Fail("Apple media playback could not seek to the requested position.", ex, VideoErrorCode.Unknown);
             });
         }
     }
@@ -884,7 +937,10 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private void ReleaseSource()
     {
         Interlocked.Increment(ref generation);
+        Interlocked.Increment(ref seekGeneration);
+        pendingSeekCount = 0;
         restartingForLoop = false;
+        restartingFromEnded = false;
         visual?.SetPlaybackActive(false);
         visual?.ClearFrame();
 
@@ -941,8 +997,14 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
     private void Fail(string message, Exception? ex, VideoErrorCode code = VideoErrorCode.Unknown)
     {
+        Interlocked.Increment(ref seekGeneration);
+        pendingSeekCount = 0;
+        restartingForLoop = false;
+        restartingFromEnded = false;
         player?.Pause();
         SetState(VideoPlaybackState.Failed);
+        Notify(nameof(CanPause));
+        Notify(nameof(CanSeek));
         UpdateLoops();
         Error?.Invoke(this, new VideoErrorEventArgs(
             string.IsNullOrWhiteSpace(message) ? "Apple media playback failed." : message,

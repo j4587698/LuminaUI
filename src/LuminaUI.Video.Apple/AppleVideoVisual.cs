@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Rendering.SceneGraph;
@@ -39,11 +41,11 @@ internal sealed class AppleVideoVisual : Control
     private int frameLoopGeneration;
     private bool stopped;
 
-    public AppleVideoVisual(AppleVideoPlayer owner)
+    public AppleVideoVisual(AppleVideoPlayer owner, bool startInFallback = false)
     {
         this.owner = owner;
         ClipToBounds = true;
-        state = new MetalRenderState(this, owner);
+        state = new MetalRenderState(this, owner, startInFallback);
     }
 
     public bool HasTopLevel => attachedTopLevel is not null;
@@ -90,13 +92,15 @@ internal sealed class AppleVideoVisual : Control
         playbackActive = false;
         frameLoopScheduled = false;
         frameLoopGeneration++;
-        state.Dispose();
+        var previousTopLevel = attachedTopLevel;
+        state.Dispose(previousTopLevel);
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
         attachedTopLevel = TopLevel.GetTopLevel(this);
+        state.MarkAttached();
         owner.OnVisualTopLevelChanged(this, attachedTopLevel is not null);
         if (playbackActive && !stopped)
             EnsureFrameLoop();
@@ -105,11 +109,12 @@ internal sealed class AppleVideoVisual : Control
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        var previousTopLevel = attachedTopLevel;
         attachedTopLevel = null;
         frameLoopScheduled = false;
         frameLoopGeneration++;
         owner.OnVisualTopLevelChanged(this, false);
-        state.ReleaseForDetach();
+        state.ReleaseForDetach(previousTopLevel);
         base.OnDetachedFromVisualTree(e);
     }
 
@@ -230,7 +235,7 @@ internal sealed class AppleVideoVisual : Control
         public void Dispose() { }
     }
 
-    private sealed class MetalRenderState(AppleVideoVisual host, AppleVideoPlayer owner) : IDisposable
+    private sealed class MetalRenderState(AppleVideoVisual host, AppleVideoPlayer owner, bool startInFallback)
     {
         [DllImport("/System/Library/Frameworks/CoreVideo.framework/CoreVideo")]
         private static extern int CVMetalTextureCacheCreate(
@@ -294,6 +299,134 @@ internal sealed class AppleVideoVisual : Control
             }
         }
 
+        private sealed class GpuResourceBundle
+        {
+            public MetalFrame? CurrentFrame { get; init; }
+            public List<MetalFrame>? RetiredFrames { get; init; }
+            public IntPtr TextureCache { get; init; }
+            public IMTLDevice? MetalDevice { get; init; }
+            public SKRuntimeEffectUniforms? Nv12Uniforms { get; init; }
+            public SKPaint? DrawPaint { get; init; }
+
+            public bool HasResources =>
+                CurrentFrame is not null ||
+                (RetiredFrames is { Count: > 0 }) ||
+                TextureCache != IntPtr.Zero ||
+                MetalDevice is not null ||
+                Nv12Uniforms is not null ||
+                DrawPaint is not null;
+
+            public void DisposeSafely()
+            {
+                try { CurrentFrame?.Dispose(); }
+                catch (Exception ex) { Trace.TraceError("Apple Metal current frame cleanup failed: {0}", ex); }
+
+                if (RetiredFrames is not null)
+                {
+                    foreach (var retired in RetiredFrames)
+                    {
+                        try { retired.Dispose(); }
+                        catch (Exception ex) { Trace.TraceError("Apple Metal retired frame cleanup failed: {0}", ex); }
+                    }
+                }
+
+                if (TextureCache != IntPtr.Zero)
+                {
+                    try
+                    {
+                        CVMetalTextureCacheFlush(TextureCache, 0);
+                        CFRelease(TextureCache);
+                    }
+                    catch (Exception ex) { Trace.TraceError("Apple Metal texture cache cleanup failed: {0}", ex); }
+                }
+
+                try { MetalDevice?.Dispose(); }
+                catch (Exception ex) { Trace.TraceError("Apple Metal device cleanup failed: {0}", ex); }
+
+                try { Nv12Uniforms?.Dispose(); }
+                catch (Exception ex) { Trace.TraceError("Apple Metal uniforms cleanup failed: {0}", ex); }
+
+                try { DrawPaint?.Dispose(); }
+                catch (Exception ex) { Trace.TraceError("Apple Metal paint cleanup failed: {0}", ex); }
+            }
+        }
+
+        private sealed class MetalCleanupControl : Control
+        {
+            private readonly Action<MetalCleanupControl> onFinished;
+            private int started;
+            private int finishPosted;
+
+            public bool HasStarted => Volatile.Read(ref started) != 0;
+
+            public MetalCleanupControl(Action<MetalCleanupControl> onFinished)
+            {
+                this.onFinished = onFinished;
+                IsHitTestVisible = false;
+                Focusable = false;
+            }
+
+            protected override Size MeasureOverride(Size availableSize) => new(1, 1);
+
+            protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+            {
+                base.OnDetachedFromVisualTree(e);
+                if (!HasStarted)
+                    DrainPendingCleanupsFallback();
+            }
+
+            public override void Render(DrawingContext context)
+            {
+                if (HasStarted) return;
+                context.Custom(new MetalCleanupDrawOperation(
+                    new Rect(0, 0, 1, 1),
+                    () => Interlocked.Exchange(ref started, 1),
+                    () =>
+                    {
+                        if (Interlocked.Exchange(ref finishPosted, 1) == 0)
+                            onFinished(this);
+                    }));
+            }
+
+            private sealed class MetalCleanupDrawOperation(Rect bounds, Action markStarted, Action onRendered) : ICustomDrawOperation
+            {
+                public Rect Bounds { get; } = bounds;
+                public bool Equals(ICustomDrawOperation? other) => false;
+                public bool HitTest(Point p) => false;
+                public void Dispose() { }
+
+                public void Render(ImmediateDrawingContext context)
+                {
+                    markStarted();
+                    try
+                    {
+                        var leaseFeature = context.TryGetFeature<ISkiaSharpApiLeaseFeature>();
+                        if (leaseFeature is not null)
+                        {
+                            using var lease = leaseFeature.Lease();
+                            DrainPendingCleanupsOnRenderThread(lease.GrContext);
+                        }
+                        else
+                        {
+                            DrainPendingCleanupsFallback();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.TraceError("Apple Metal deferred render-thread cleanup failed: {0}", ex);
+                        DrainPendingCleanupsFallback();
+                    }
+                    finally
+                    {
+                        onRendered();
+                    }
+                }
+            }
+        }
+
+        private static readonly Lock PendingCleanupSync = new();
+        private static readonly Queue<GpuResourceBundle> PendingCleanups = new();
+
         private readonly object handoffSync = new();
         private readonly object gpuSync = new();
         private readonly Queue<MetalFrame> retiredFrames = new();
@@ -302,7 +435,8 @@ internal sealed class AppleVideoVisual : Control
         private double pendingDisplayWidth, pendingDisplayHeight;
         private bool clearRequested;
         private volatile bool disposed;
-        private volatile bool fallbackTriggered;
+        private volatile bool detached;
+        private volatile bool fallbackTriggered = startInFallback;
         private volatile bool nv12FallbackTriggered;
         private string? reportedMode;
 
@@ -321,6 +455,12 @@ internal sealed class AppleVideoVisual : Control
 
         public bool IsFallback => fallbackTriggered;
 
+        public void MarkAttached()
+        {
+            if (!disposed)
+                detached = false;
+        }
+
         public void SubmitPixelBuffer(CVPixelBuffer pixelBuffer, double displayWidth, double displayHeight)
         {
             CVPixelBuffer? superseded = null;
@@ -336,7 +476,6 @@ internal sealed class AppleVideoVisual : Control
                     pendingBuffer = pixelBuffer;
                     pendingDisplayWidth = displayWidth;
                     pendingDisplayHeight = displayHeight;
-                    clearRequested = false;
                 }
             }
             superseded?.Dispose();
@@ -381,15 +520,21 @@ internal sealed class AppleVideoVisual : Control
 
             lock (gpuSync)
             {
-                if (disposed)
+                DrainPendingCleanupsOnRenderThread(grContext);
+
+                if (disposed || detached || fallbackTriggered)
                 {
-                    ReleaseGpuResourcesLocked();
+                    if (HasGpuResourcesLocked())
+                    {
+                        grContext.Flush(submit: true, synchronous: true);
+                        ReleaseGpuResourcesLocked();
+                    }
                     return;
                 }
 
                 if (!EnsureTextureCacheLocked())
                 {
-                    TriggerFallback("CoreVideo could not create a Metal texture cache.");
+                    TriggerFallbackLocked(grContext, "CoreVideo could not create a Metal texture cache.");
                     return;
                 }
                 if (reportedMode is null)
@@ -408,11 +553,15 @@ internal sealed class AppleVideoVisual : Control
                     displayH = pendingDisplayHeight;
                 }
 
-                if (shouldClear && currentFrame is not null)
+                if (shouldClear)
                 {
-                    RetireFrameLocked(currentFrame);
-                    currentFrame = null;
+                    if (currentFrame is not null)
+                    {
+                        RetireFrameLocked(currentFrame);
+                        currentFrame = null;
+                    }
                     cachedColorMatrix = null;
+                    cachedColorHeight = 0;
                 }
 
                 if (nextBuffer is not null)
@@ -426,6 +575,10 @@ internal sealed class AppleVideoVisual : Control
                         ReportMode(built.IsNv12
                             ? "GPU (Skia Metal NV12 direct)"
                             : "GPU (Skia Metal BGRA direct)");
+                    }
+                    else if (fallbackTriggered)
+                    {
+                        return;
                     }
                 }
 
@@ -454,6 +607,7 @@ internal sealed class AppleVideoVisual : Control
                     canvas.DrawImage(currentFrame.Image0, srcRect, dstRect, LinearSampling, drawPaint);
                 }
                 canvas.Restore();
+                grContext.Flush(submit: true);
             }
         }
 
@@ -504,7 +658,7 @@ internal sealed class AppleVideoVisual : Control
             }
 
             pixelBuffer.Dispose();
-            TriggerFallback($"Unsupported Apple pixel format: {format}.");
+            TriggerFallbackLocked(grContext, $"Unsupported Apple pixel format: {format}.");
             return null;
         }
 
@@ -724,7 +878,7 @@ internal sealed class AppleVideoVisual : Control
                         MtlPixelFormatBGRA8Unorm, (nuint)width, (nuint)height, 0, out cvTex) != 0 || cvTex == IntPtr.Zero)
                 {
                     pixelBuffer.Dispose();
-                    TriggerFallback("CoreVideo could not create a BGRA Metal texture from pixel buffer.");
+                    TriggerFallbackLocked(grContext, "CoreVideo could not create a BGRA Metal texture from pixel buffer.");
                     return null;
                 }
 
@@ -733,7 +887,7 @@ internal sealed class AppleVideoVisual : Control
                 {
                     CFRelease(cvTex);
                     pixelBuffer.Dispose();
-                    TriggerFallback("CoreVideo returned a null Metal texture.");
+                    TriggerFallbackLocked(grContext, "CoreVideo returned a null Metal texture.");
                     return null;
                 }
 
@@ -744,7 +898,7 @@ internal sealed class AppleVideoVisual : Control
                     backendTex.Dispose();
                     CFRelease(cvTex);
                     pixelBuffer.Dispose();
-                    TriggerFallback("Skia could not wrap the Metal BGRA texture.");
+                    TriggerFallbackLocked(grContext, "Skia could not wrap the Metal BGRA texture.");
                     return null;
                 }
 
@@ -767,7 +921,7 @@ internal sealed class AppleVideoVisual : Control
                 backendTex?.Dispose();
                 if (cvTex != IntPtr.Zero) CFRelease(cvTex);
                 pixelBuffer.Dispose();
-                TriggerFallback(ex.Message);
+                TriggerFallbackLocked(grContext, ex.Message);
                 return null;
             }
         }
@@ -821,6 +975,16 @@ internal sealed class AppleVideoVisual : Control
             Dispatcher.UIThread.Post(() => owner.OnNv12Unsupported(host));
         }
 
+        private void TriggerFallbackLocked(GRContext grContext, string reason)
+        {
+            if (HasGpuResourcesLocked())
+            {
+                grContext.Flush(submit: true, synchronous: true);
+                ReleaseGpuResourcesLocked();
+            }
+            TriggerFallback(reason);
+        }
+
         private void TriggerFallback(string reason)
         {
             if (fallbackTriggered) return;
@@ -835,31 +999,123 @@ internal sealed class AppleVideoVisual : Control
             Dispatcher.UIThread.Post(() => owner.OnMetalFallback(host, reason));
         }
 
-        private void ReleaseGpuResourcesLocked()
+        private bool HasGpuResourcesLocked() =>
+            currentFrame is not null ||
+            retiredFrames.Count > 0 ||
+            textureCache != IntPtr.Zero ||
+            metalDevice is not null ||
+            nv12Uniforms is not null ||
+            drawPaint is not null;
+
+        private GpuResourceBundle ExtractGpuResourcesLocked()
         {
-            currentFrame?.Dispose();
-            currentFrame = null;
-            while (retiredFrames.Count > 0)
-                retiredFrames.Dequeue().Dispose();
-            if (textureCache != IntPtr.Zero)
+            List<MetalFrame>? retired = null;
+            if (retiredFrames.Count > 0)
             {
-                CVMetalTextureCacheFlush(textureCache, 0);
-                CFRelease(textureCache);
-                textureCache = IntPtr.Zero;
+                retired = new List<MetalFrame>(retiredFrames.Count);
+                while (retiredFrames.Count > 0)
+                    retired.Add(retiredFrames.Dequeue());
             }
+
+            var bundle = new GpuResourceBundle
+            {
+                CurrentFrame = currentFrame,
+                RetiredFrames = retired,
+                TextureCache = textureCache,
+                MetalDevice = metalDevice,
+                Nv12Uniforms = nv12Uniforms,
+                DrawPaint = drawPaint
+            };
+
+            currentFrame = null;
+            textureCache = IntPtr.Zero;
+            metalDevice = null;
+            nv12Uniforms = null;
+            drawPaint = null;
             framesSinceFlush = 0;
             cachedColorMatrix = null;
             cachedColorHeight = 0;
-            metalDevice?.Dispose();
-            metalDevice = null;
-            nv12Uniforms?.Dispose();
-            nv12Uniforms = null;
-            drawPaint?.Dispose();
-            drawPaint = null;
+            return bundle;
         }
 
-        public void ReleaseForDetach()
+        private void ReleaseGpuResourcesLocked()
         {
+            ExtractGpuResourcesLocked().DisposeSafely();
+        }
+
+        private static void DrainPendingCleanupsOnRenderThread(GRContext? grContext)
+        {
+            List<GpuResourceBundle>? batch = null;
+            lock (PendingCleanupSync)
+            {
+                if (PendingCleanups.Count == 0)
+                    return;
+                batch = new List<GpuResourceBundle>(PendingCleanups.Count);
+                while (PendingCleanups.Count > 0)
+                    batch.Add(PendingCleanups.Dequeue());
+            }
+
+            try
+            {
+                grContext?.Flush(submit: true, synchronous: true);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError("Apple Metal synchronous flush during cleanup failed: {0}", ex);
+            }
+
+            foreach (var bundle in batch)
+                bundle.DisposeSafely();
+        }
+
+        private static void DrainPendingCleanupsFallback()
+        {
+            List<GpuResourceBundle>? batch = null;
+            lock (PendingCleanupSync)
+            {
+                if (PendingCleanups.Count == 0)
+                    return;
+                batch = new List<GpuResourceBundle>(PendingCleanups.Count);
+                while (PendingCleanups.Count > 0)
+                    batch.Add(PendingCleanups.Dequeue());
+            }
+
+            foreach (var bundle in batch)
+                bundle.DisposeSafely();
+        }
+
+        private static void ScheduleRenderThreadCleanup(TopLevel? topLevel)
+        {
+            void AttachProbe()
+            {
+                if (topLevel is not null && OverlayLayer.GetOverlayLayer(topLevel) is { } overlay)
+                {
+                    MetalCleanupControl? probe = null;
+                    probe = new MetalCleanupControl(control =>
+                    {
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            overlay.Children.Remove(control);
+                        }, DispatcherPriority.Background);
+                    });
+                    overlay.Children.Add(probe);
+                    probe.InvalidateVisual();
+                    return;
+                }
+
+                // No active TopLevel/OverlayLayer remains (e.g., window closing); release queued resources on background turn.
+                Dispatcher.UIThread.Post(DrainPendingCleanupsFallback, DispatcherPriority.Background);
+            }
+
+            if (Dispatcher.UIThread.CheckAccess())
+                AttachProbe();
+            else
+                Dispatcher.UIThread.Post(AttachProbe, DispatcherPriority.Render);
+        }
+
+        public void ReleaseForDetach(TopLevel? topLevel)
+        {
+            detached = true;
             CVPixelBuffer? dropped;
             lock (handoffSync)
             {
@@ -868,16 +1124,26 @@ internal sealed class AppleVideoVisual : Control
             }
             dropped?.Dispose();
 
+            GpuResourceBundle bundle;
             lock (gpuSync)
             {
-                ReleaseGpuResourcesLocked();
+                bundle = ExtractGpuResourcesLocked();
             }
+
+            if (!bundle.HasResources)
+                return;
+
+            lock (PendingCleanupSync)
+            {
+                PendingCleanups.Enqueue(bundle);
+            }
+            ScheduleRenderThreadCleanup(topLevel);
         }
 
-        public void Dispose()
+        public void Dispose(TopLevel? topLevel)
         {
             disposed = true;
-            ReleaseForDetach();
+            ReleaseForDetach(topLevel);
         }
     }
 }
