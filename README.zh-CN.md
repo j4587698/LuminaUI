@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-LuminaUI 是一套面向 Avalonia 12 的组件库，覆盖桌面、浏览器和移动端风格的应用壳层。它提供统一的视觉体系、可复用控件、导航基础设施、覆盖层、本地化支持，ColorPicker、DataGrid、TreeDataGrid 的可选主题集成，以及一套主题化图表包。
+LuminaUI 是一套面向 Avalonia 12 的组件库，覆盖桌面、浏览器和移动端风格的应用壳层。它提供统一的视觉体系、可复用控件、导航基础设施、覆盖层、本地化支持，ColorPicker、DataGrid、TreeDataGrid 的可选主题集成，以及主题化的图表、Markdown 与跨平台视频播放包。
 
 NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、浏览器、Android 和 iOS Demo 宿主均使用 `.NET 11` 编译。Avalonia 版本为 `12.2.0`；ColorPicker 跟随 Avalonia 版本，DataGrid 则保持在 `12.1.2`，等待其独立仓库发布 12.2。
 
@@ -18,6 +18,7 @@ NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、�
 | `LuminaUI.TreeDataGrid` | TreeDataGrid.Avalonia 的 Lumina 主题集成。 |
 | `LuminaUI.Charts` | 基于 Lumina 主题的手绘图表控件：折线/面积、柱状、散点、饼图/环形图与雷达图。 |
 | `LuminaUI.Markdown` | 基于 Lumina 主题的 Markdown 渲染控件：标题、列表、表格、代码块、引用、图片与可点击链接。 |
+| `LuminaUI.Video` | 跨平台 Avalonia 视频播放控件（`VideoView`、`VideoPlayerControl`），内置 Windows（D3D11）、Android（ExoPlayer + Skia OES）、Linux（`libmpv` OpenGL/VA-API）与 macOS/iOS（AVFoundation + Metal）GPU 加速后端。 |
 
 ## 功能概览
 
@@ -29,6 +30,7 @@ NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、�
 - 数据录入与展示：文本输入、验证码输入、表单、选择控件、选择器、日期范围、范围滑块、分页、描述列表、属性列表、时间线、步骤条、索引列表和联动分类。
 - 图表：一个可主题化的图表家族，包含笛卡尔折线/面积、分组柱状、散点、样条、阶梯折线、组合/混合序列；以及饼图/环形图和雷达图。支持可配置的数值/类别轴、自定义刻度步长与标签格式化、大数据逐像素降采样、悬停十字线与扇区/多边形提示框、基于可观察集合的响应式实时数据、数据变化过渡动画（含连续实时流动形变）、固定轴实时仪表盘视口。
 - Markdown：基于 Markdig 解析、由 Lumina 主题渲染的文档控件，支持标题、列表、表格、代码块、引用、图片与可点击链接，文本可选中复制。
+- 视频播放：提供 `VideoView` 与可模板化的 `VideoPlayerControl`，内置深色毛玻璃悬浮控制栏（播放/暂停、快退/快进 10 秒、停止、带缓冲条的进度条、`0.5x–2x` 倍速菜单、循环播放、三段音量/静音、全屏、中央播放/重播浮标与缓冲加载环、快捷键以及结构化 `VideoErrorCode`）。底层覆盖 Windows（MediaPlayer + D3D11 共享纹理）、Android（Media3 ExoPlayer + Skia OES 直绘）、Linux（纯 P/Invoke `libmpv` OpenGL + VA-API 硬解与软件回退）与 macOS/iOS（AVFoundation + Skia Metal）。各平台说明详见 [src/LuminaUI.Video/README.md](src/LuminaUI.Video/README.md)。
 - 支持应用层覆盖的本地化资源。
 - 共享 Demo 项目，并提供 Desktop、Browser、Android 和 iOS 宿主。
 
@@ -44,7 +46,8 @@ NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、�
              xmlns:luminaDataGrid="using:LuminaUI.DataGrid"
              xmlns:luminaTreeDataGrid="using:LuminaUI.TreeDataGrid"
              xmlns:luminaCharts="using:LuminaUI.Charts"
-             xmlns:luminaMarkdown="using:LuminaUI.Markdown">
+             xmlns:luminaMarkdown="using:LuminaUI.Markdown"
+             xmlns:luminaVideo="using:LuminaUI.Video">
   <Application.Styles>
     <lumina:LuminaTheme />
 
@@ -54,6 +57,7 @@ NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、�
     <luminaTreeDataGrid:LuminaTreeDataGridTheme />
     <luminaCharts:LuminaChartsTheme />
     <luminaMarkdown:LuminaMarkdownTheme />
+    <luminaVideo:LuminaVideoTheme />
   </Application.Styles>
 </Application>
 ```
@@ -119,26 +123,55 @@ NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、�
 
 同一优先级的返回项先按视觉树从内向外处理，同一深度再按后注册先处理。没有任何返回项可处理时，Shell 会触发 `UnhandledBackRequested`；事件仍未标记为已处理时，请求将继续交给平台，可用于实现“再按一次退出”等应用级策略。
 
+### 视频播放器
+
+在共享 UI 项目和各平台宿主项目中安装 `LuminaUI.Video` 元包（`.NET 11`），NuGet 会按目标框架自动引入对应平台后端（`WindowsVideoPlayer`、`AndroidVideoPlayer`、`LinuxVideoPlayer` 或 `AppleVideoPlayer`）。Linux 宿主需要系统已安装 `libmpv` 运行时（如 Ubuntu/Debian 执行 `sudo apt install libmpv2`，Fedora 执行 `sudo dnf install mpv-libs`，Arch 执行 `sudo pacman -S mpv`）。
+
+```xml
+<luminaVideo:VideoPlayerControl x:Name="PlayerControl"
+                                Stretch="Uniform" />
+```
+
+```csharp
+// 在各平台宿主中构造对应后端，并以 IVideoPlayer 传入共享 UI
+IVideoPlayer player = new WindowsVideoPlayer(); // 或 AndroidVideoPlayer / LinuxVideoPlayer / AppleVideoPlayer
+player.Error += (_, e) => Debug.WriteLine($"{e.Code}: {e.Message}");
+PlayerControl.Player = player;
+player.Source = new Uri("https://example.com/sample.mp4");
+player.Play();
+```
+
+完整的架构说明、打包方式与各平台注意事项请查看 [src/LuminaUI.Video/README.md](src/LuminaUI.Video/README.md)。
+
 ## 目录结构
 
 ```text
 src/
-  LuminaUI/              核心控件、主题资源、本地化、Shell 和服务。
-  LuminaUI.ColorPicker/  可选 ColorPicker 主题包。
-  LuminaUI.DataGrid/     可选 DataGrid 主题包。
-  LuminaUI.TreeDataGrid/ 可选 TreeDataGrid 主题包。
-  LuminaUI.Charts/       可选图表控件包。
-  LuminaUI.Markdown/     可选 Markdown 渲染包。
+  LuminaUI/                核心控件、主题资源、本地化、Shell 和服务。
+  LuminaUI.ColorPicker/    可选 ColorPicker 主题包。
+  LuminaUI.DataGrid/       可选 DataGrid 主题包。
+  LuminaUI.TreeDataGrid/   可选 TreeDataGrid 主题包。
+  LuminaUI.Charts/         可选图表控件包。
+  LuminaUI.Markdown/       可选 Markdown 渲染包。
+  LuminaUI.Video/          共享视频播放控件、IVideoPlayer 契约、主题与本地化。
+  LuminaUI.Video.Package/  按目标框架自动选择平台后端的 NuGet 元包。
+  LuminaUI.Video.Windows/  Windows MediaPlayer + D3D11 共享纹理后端。
+  LuminaUI.Video.Android/  Android Media3 ExoPlayer + Skia OES 后端。
+  LuminaUI.Video.Linux/    Linux libmpv OpenGL/VA-API 后端（纯 P/Invoke）。
+  LuminaUI.Video.Apple/    macOS/iOS AVFoundation + Skia Metal 后端。
 
 demo/
-  LuminaUI.Demo/         共享 Demo 视图和 ViewModel。
-  LuminaUI.Demo.Desktop/ 桌面端宿主。
-  LuminaUI.Demo.Browser/ 浏览器宿主。
-  LuminaUI.Demo.Android/ Android 宿主。
-  LuminaUI.Demo.iOS/     iOS 宿主。
+  LuminaUI.Demo/           共享 Demo 视图和 ViewModel（含 组件 → 视频播放器 页面）。
+  LuminaUI.Demo.Desktop/   桌面端宿主（Windows / Linux / macOS）。
+  LuminaUI.Demo.Browser/   浏览器宿主。
+  LuminaUI.Demo.Android/   Android 宿主。
+  LuminaUI.Demo.iOS/       iOS 宿主。
 
 tests/
-  LuminaUI.Tests/        Headless 测试。
+  LuminaUI.Tests/                核心 Headless 测试。
+  LuminaUI.Video.Tests/          视频控件与 Windows 后端测试。
+  LuminaUI.Video.Android.Tests/  Android OES GL 清理协调器测试。
+  LuminaUI.Video.Linux.Tests/    Linux libmpv 集成测试。
 ```
 
 ## 诊断（MCP & DevTools）
@@ -224,6 +257,8 @@ dotnet build demo/LuminaUI.Demo.iOS/LuminaUI.Demo.iOS.csproj
 
 ```bash
 dotnet test tests/LuminaUI.Tests/LuminaUI.Tests.csproj
+dotnet test tests/LuminaUI.Video.Tests/LuminaUI.Video.Tests.csproj
+dotnet test tests/LuminaUI.Video.Android.Tests/LuminaUI.Video.Android.Tests.csproj
 ```
 
 CI 会在每个 pull request 上运行它。
@@ -237,6 +272,7 @@ dotnet pack src/LuminaUI.DataGrid/LuminaUI.DataGrid.csproj -c Release
 dotnet pack src/LuminaUI.TreeDataGrid/LuminaUI.TreeDataGrid.csproj -c Release
 dotnet pack src/LuminaUI.Charts/LuminaUI.Charts.csproj -c Release
 dotnet pack src/LuminaUI.Markdown/LuminaUI.Markdown.csproj -c Release
+dotnet pack src/LuminaUI.Video.Package/LuminaUI.Video.Package.csproj -c Release
 ```
 
 ## 版本策略

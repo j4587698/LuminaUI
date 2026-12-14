@@ -32,5 +32,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\LuminaUI.Demo\LuminaUI.Demo.csproj" />
+    <ProjectReference Include="..\..\src\LuminaUI.Video.Android\LuminaUI.Video.Android.csproj" />
   </ItemGroup>
 </Project>

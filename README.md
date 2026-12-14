@@ -2,7 +2,7 @@
 
 [中文说明](README.zh-CN.md)
 
-LuminaUI is an Avalonia 12 component library for desktop, browser, and mobile-style application shells. It provides a shared visual system, reusable controls, navigation primitives, overlays, localization support, optional themed integrations for ColorPicker, DataGrid, and TreeDataGrid, and a themed chart package.
+LuminaUI is an Avalonia 12 component library for desktop, browser, and mobile-style application shells. It provides a shared visual system, reusable controls, navigation primitives, overlays, localization support, optional themed integrations for ColorPicker, DataGrid, and TreeDataGrid, plus themed packages for Charts, Markdown, and cross-platform Video playback.
 
 The NuGet packages target `.NET 8`, `.NET 9`, `.NET 10`, and `.NET 11`. All demo hosts (desktop, browser, Android, and iOS) compile for `.NET 11`. The current Avalonia version is `12.2.0`; ColorPicker tracks Avalonia while DataGrid remains on `12.1.2` until its separate repository ships a 12.2 release.
 
@@ -18,6 +18,7 @@ Backdrop blur updates automatically. The deprecated `AcrylicCached` and `Cached`
 | `LuminaUI.TreeDataGrid` | Lumina theme integration for TreeDataGrid.Avalonia. |
 | `LuminaUI.Charts` | Lumina-themed, custom-drawn chart controls: line/area, bar, scatter, pie/donut, and radar. |
 | `LuminaUI.Markdown` | Lumina-themed Markdown renderer: headings, lists, tables, code blocks, quotes, images, and clickable links. |
+| `LuminaUI.Video` | Cross-platform Avalonia video player (`VideoView`, `VideoPlayerControl`) with GPU-accelerated backends for Windows (D3D11), Android (ExoPlayer + Skia OES), Linux (`libmpv` OpenGL/VA-API), and macOS/iOS (AVFoundation + Metal). |
 
 ## Features
 
@@ -29,6 +30,7 @@ Backdrop blur updates automatically. The deprecated `AcrylicCached` and `Cached`
 - Data entry and display: text inputs, OTP input, forms, selection controls, pickers, date range picker, range slider, pagination, descriptions, properties, timeline, steps, indexed lists, and linked categories.
 - Charts: a themable chart family including Cartesian line/area, grouped bar, scatter, spline, step-line, and combo/mixed series; plus pie/donut and radar charts. Configurable numeric/category axes, custom tick steps and label formatters, per-pixel decimation for large series, hover crosshairs and slice/polygon tooltips, reactive live data via observable collections, animated data-change transitions (including continuous live-stream morph), and fixed-axis viewports for real-time dashboards.
 - Markdown: a Markdig-backed renderer whose document tree is themed by Lumina - headings, lists, tables, code blocks, quotes, images and clickable links, with selection and copy.
+- Video: `VideoView` and templated `VideoPlayerControl` with a dark frosted-glass floating toolbar (play/pause, ±10s skip, stop, buffered seek bar, playback speed `0.5x–2x`, loop toggle, 3-state volume/mute, fullscreen, center play/replay badge & buffering spinner, keyboard shortcuts, and structured `VideoErrorCode`). Backed by native GPU pipelines on Windows (MediaPlayer + D3D11 shared textures), Android (Media3 ExoPlayer + direct Skia OES), Linux (`libmpv` OpenGL + VA-API hardware decoding with software fallback), and macOS/iOS (AVFoundation + Skia Metal). See [src/LuminaUI.Video/README.md](src/LuminaUI.Video/README.md) for platform details.
 - Localization resources with application-level override support.
 - Shared demo project with Desktop, Browser, Android, and iOS hosts.
 
@@ -44,7 +46,8 @@ Reference the packages or projects you need, then register the theme in `App.axa
              xmlns:luminaDataGrid="using:LuminaUI.DataGrid"
              xmlns:luminaTreeDataGrid="using:LuminaUI.TreeDataGrid"
              xmlns:luminaCharts="using:LuminaUI.Charts"
-             xmlns:luminaMarkdown="using:LuminaUI.Markdown">
+             xmlns:luminaMarkdown="using:LuminaUI.Markdown"
+             xmlns:luminaVideo="using:LuminaUI.Video">
   <Application.Styles>
     <lumina:LuminaTheme />
 
@@ -54,6 +57,7 @@ Reference the packages or projects you need, then register the theme in `App.axa
     <luminaTreeDataGrid:LuminaTreeDataGridTheme />
     <luminaCharts:LuminaChartsTheme />
     <luminaMarkdown:LuminaMarkdownTheme />
+    <luminaVideo:LuminaVideoTheme />
   </Application.Styles>
 </Application>
 ```
@@ -119,26 +123,55 @@ Use `LuminaOverlayHost` directly only when an application does not use `LuminaSh
 
 Handlers at the same priority run from the deepest visual owner outward, then in last-in-first-out order at the same depth. When no handler consumes the request, the shell raises `UnhandledBackRequested`. If the event remains unhandled, the request is passed to the platform, which enables application policies such as “press back again to exit.”
 
+### Video player
+
+Install the `LuminaUI.Video` meta-package (`.NET 11`) in both your shared UI project and platform host projects; NuGet automatically selects the matching backend (`WindowsVideoPlayer`, `AndroidVideoPlayer`, `LinuxVideoPlayer`, or `AppleVideoPlayer`). Linux hosts require system `libmpv` installed (e.g. `sudo apt install libmpv2`, `sudo dnf install mpv-libs`, or `sudo pacman -S mpv`).
+
+```xml
+<luminaVideo:VideoPlayerControl x:Name="PlayerControl"
+                                Stretch="Uniform" />
+```
+
+```csharp
+// Construct the platform backend in the host and pass it as IVideoPlayer
+IVideoPlayer player = new WindowsVideoPlayer(); // or AndroidVideoPlayer / LinuxVideoPlayer / AppleVideoPlayer
+player.Error += (_, e) => Debug.WriteLine($"{e.Code}: {e.Message}");
+PlayerControl.Player = player;
+player.Source = new Uri("https://example.com/sample.mp4");
+player.Play();
+```
+
+Full architecture notes, packaging details, and platform caveats are documented in [src/LuminaUI.Video/README.md](src/LuminaUI.Video/README.md).
+
 ## Repository Layout
 
 ```text
 src/
-  LuminaUI/              Core controls, theme resources, localization, shell, and services.
-  LuminaUI.ColorPicker/  Optional ColorPicker theme package.
-  LuminaUI.DataGrid/     Optional DataGrid theme package.
-  LuminaUI.TreeDataGrid/ Optional TreeDataGrid theme package.
-  LuminaUI.Charts/       Optional chart controls package.
-  LuminaUI.Markdown/     Optional Markdown renderer package.
+  LuminaUI/                Core controls, theme resources, localization, shell, and services.
+  LuminaUI.ColorPicker/    Optional ColorPicker theme package.
+  LuminaUI.DataGrid/       Optional DataGrid theme package.
+  LuminaUI.TreeDataGrid/   Optional TreeDataGrid theme package.
+  LuminaUI.Charts/         Optional chart controls package.
+  LuminaUI.Markdown/       Optional Markdown renderer package.
+  LuminaUI.Video/          Shared video player controls, IVideoPlayer contract, theme, and localization.
+  LuminaUI.Video.Package/  Multi-TFM meta-package selecting platform video backends.
+  LuminaUI.Video.Windows/  Windows MediaPlayer + D3D11 shared-texture backend.
+  LuminaUI.Video.Android/  Android Media3 ExoPlayer + Skia OES backend.
+  LuminaUI.Video.Linux/    Linux libmpv OpenGL/VA-API backend (pure P/Invoke).
+  LuminaUI.Video.Apple/    macOS/iOS AVFoundation + Skia Metal backend.
 
 demo/
-  LuminaUI.Demo/         Shared demo views and view models.
-  LuminaUI.Demo.Desktop/ Desktop host.
-  LuminaUI.Demo.Browser/ Browser host.
-  LuminaUI.Demo.Android/ Android host.
-  LuminaUI.Demo.iOS/     iOS host.
+  LuminaUI.Demo/           Shared demo views and view models (includes Components -> Video Player).
+  LuminaUI.Demo.Desktop/   Desktop host (Windows, Linux, macOS).
+  LuminaUI.Demo.Browser/   Browser host.
+  LuminaUI.Demo.Android/   Android host.
+  LuminaUI.Demo.iOS/       iOS host.
 
 tests/
-  LuminaUI.Tests/        Headless test suite.
+  LuminaUI.Tests/                Core headless test suite.
+  LuminaUI.Video.Tests/          Video UI and Windows backend tests.
+  LuminaUI.Video.Android.Tests/  Android OES GL cleanup coordinator tests.
+  LuminaUI.Video.Linux.Tests/    Linux libmpv integration tests.
 ```
 
 ## Diagnostics (MCP & DevTools)
@@ -224,6 +257,8 @@ Run the test suite (headless, no display needed):
 
 ```bash
 dotnet test tests/LuminaUI.Tests/LuminaUI.Tests.csproj
+dotnet test tests/LuminaUI.Video.Tests/LuminaUI.Video.Tests.csproj
+dotnet test tests/LuminaUI.Video.Android.Tests/LuminaUI.Video.Android.Tests.csproj
 ```
 
 CI runs it on every pull request.
@@ -237,6 +272,7 @@ dotnet pack src/LuminaUI.DataGrid/LuminaUI.DataGrid.csproj -c Release
 dotnet pack src/LuminaUI.TreeDataGrid/LuminaUI.TreeDataGrid.csproj -c Release
 dotnet pack src/LuminaUI.Charts/LuminaUI.Charts.csproj -c Release
 dotnet pack src/LuminaUI.Markdown/LuminaUI.Markdown.csproj -c Release
+dotnet pack src/LuminaUI.Video.Package/LuminaUI.Video.Package.csproj -c Release
 ```
 
 ## Versioning

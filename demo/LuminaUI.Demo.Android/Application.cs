@@ -6,7 +6,7 @@ using LuminaUI.Demo;
 
 namespace LuminaUI.Demo.Android;
 
-[Application]
+[Application(UsesCleartextTraffic = true)]
 public class Application : AvaloniaAndroidApplication<App>
 {
     protected Application(nint javaReference, JniHandleOwnership transfer)

@@ -66,6 +66,7 @@
                             <lumina:LuminaNavigationItem Name="NavCards" Classes="Child" Header="{l10n:Loc Sandbox.Nav.Cards}" Icon="{x:Static material:MaterialIconKind.CardTextOutline}" />
                             <lumina:LuminaNavigationItem Name="NavGroupBox" Classes="Child" Header="{l10n:Loc Sandbox.Nav.GroupBox}" Icon="{x:Static material:MaterialIconKind.Group}" />
                             <lumina:LuminaNavigationItem Name="NavImages" Classes="Child" Header="{l10n:Loc Sandbox.Nav.Images}" Icon="{x:Static material:MaterialIconKind.Image}" />
+                            <lumina:LuminaNavigationItem Name="NavVideo" Classes="Child" Header="{l10n:Loc Sandbox.Nav.Video}" Icon="{x:Static material:MaterialIconKind.MotionPlay}" />
                             <lumina:LuminaNavigationItem Name="NavAvatarBadge" Classes="Child" Header="{l10n:Loc Sandbox.Nav.AvatarBadge}" Icon="{x:Static material:MaterialIconKind.AccountBadge}" />
                             <lumina:LuminaNavigationItem Name="NavActionsGroup" Classes="Child" Header="{l10n:Loc Sandbox.Nav.Actions}" Icon="{x:Static material:MaterialIconKind.GestureTapButton}" IsExpanded="True">
                                 <lumina:LuminaNavigationItem Name="NavButtons" Classes="Child" Header="{l10n:Loc Sandbox.Nav.Buttons}" Icon="{x:Static material:MaterialIconKind.GestureTapButton}" />
