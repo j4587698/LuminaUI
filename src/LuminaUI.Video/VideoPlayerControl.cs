@@ -9,6 +9,7 @@ using Avalonia.Markup.Xaml;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using LuminaUI.Controls;
 using LuminaUI.Enums;
 using LuminaUI.Localization;
@@ -122,6 +123,7 @@ public class VideoPlayerControl : TemplatedControl
     private bool defaultResourcesAttached;
     private bool updating;
     private bool seeking;
+    private bool suppressSeekUntilRelease;
     private bool changingVolume;
     private bool keyboardNavigation;
     private bool speedFlyoutOpen;
@@ -166,7 +168,7 @@ public class VideoPlayerControl : TemplatedControl
         add
         {
             fullScreenRequested += value;
-            if (fullScreenButton is not null) fullScreenButton.IsEnabled = true;
+            if (fullScreenButton is not null) fullScreenButton.IsEnabled = fullScreenRequested is not null;
         }
         remove
         {
@@ -263,26 +265,37 @@ public class VideoPlayerControl : TemplatedControl
         if (change.Property == PlayerProperty)
         {
             singleClickTimer.Stop();
+            speedFlyout?.Hide();
+            speedFlyoutOpen = false;
+            Exception? disposeError = null;
             if (change.OldValue is IVideoPlayer old)
             {
                 UnsubscribePlayer(old);
                 if (videoView is not null && ReferenceEquals(videoView.Player, old))
                     videoView.Player = null;
                 if (AutoDisposePlayer)
-                    old.Dispose();
-            }
-            if (change.NewValue is IVideoPlayer current)
-            {
-                SubscribePlayer(current);
-                if (videoView is not null)
-                    videoView.Player = current;
+                {
+                    try { old.Dispose(); }
+                    catch (Exception ex) { disposeError = ex; }
+                }
             }
             seeking = false;
+            suppressSeekUntilRelease = false;
+            changingVolume = false;
             errorMessage = null;
             lastPositionSeconds = -1;
             lastDurationSeconds = -2;
+            if (change.NewValue is IVideoPlayer current)
+            {
+                if (this.IsAttachedToVisualTree())
+                    SubscribePlayer(current);
+                if (videoView is not null)
+                    videoView.Player = current;
+            }
             RefreshControls();
             RevealControls();
+            if (disposeError is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(disposeError).Throw();
         }
         else if (change.Property == IsFullScreenProperty)
         {
@@ -310,23 +323,31 @@ public class VideoPlayerControl : TemplatedControl
         base.OnAttachedToVisualTree(e);
         EnsureDefaultThemeResources();
         LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        ApplyStaticLabelsAndIcons();
         if (Player is { } current)
         {
             SubscribePlayer(current);
             if (videoView is not null && !ReferenceEquals(videoView.Player, current))
                 videoView.Player = current;
-            RefreshControls();
         }
+        RefreshControls();
+        RevealControls();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         hideTimer.Stop();
         singleClickTimer.Stop();
+        seeking = false;
+        suppressSeekUntilRelease = false;
+        changingVolume = false;
+        keyboardNavigation = false;
+        speedFlyout?.Hide();
+        speedFlyoutOpen = false;
         LuminaLocalization.LanguageChanged -= OnLanguageChanged;
         if (AutoDisposePlayer)
         {
-            Player = null;
+            SetCurrentValue(PlayerProperty, null);
         }
         else if (Player is { } current)
         {
@@ -346,10 +367,11 @@ public class VideoPlayerControl : TemplatedControl
                 e.Handled = true;
                 break;
             case Key.M:
-                Execute(p => p.IsMuted = !p.IsMuted);
+                Execute(p => p.IsMuted = !p.IsMuted, clearError: false);
                 e.Handled = true;
                 break;
             case Key.F when fullScreenRequested is not null:
+                singleClickTimer.Stop();
                 fullScreenRequested.Invoke(this, EventArgs.Empty);
                 e.Handled = true;
                 break;
@@ -362,11 +384,11 @@ public class VideoPlayerControl : TemplatedControl
                 e.Handled = true;
                 break;
             case Key.Up:
-                Execute(p => p.Volume = Math.Clamp(p.Volume + 0.05, 0, 1));
+                Execute(p => p.Volume = Math.Clamp(p.Volume + 0.05, 0, 1), clearError: false);
                 e.Handled = true;
                 break;
             case Key.Down:
-                Execute(p => p.Volume = Math.Clamp(p.Volume - 0.05, 0, 1));
+                Execute(p => p.Volume = Math.Clamp(p.Volume - 0.05, 0, 1), clearError: false);
                 e.Handled = true;
                 break;
         }
@@ -427,6 +449,10 @@ public class VideoPlayerControl : TemplatedControl
             speedFlyout = null;
         }
         speedFlyoutOpen = false;
+        seeking = false;
+        suppressSeekUntilRelease = false;
+        changingVolume = false;
+        keyboardNavigation = false;
         if (seekSlider is not null)
         {
             seekSlider.RemoveHandler(PointerPressedEvent, OnSeekPointerPressedTunnel);
@@ -491,15 +517,15 @@ public class VideoPlayerControl : TemplatedControl
     }
 
     private void OnPlayPauseClick(object? sender, RoutedEventArgs e) => TogglePlayPause();
-    private void OnRewindClick(object? sender, RoutedEventArgs e) => SeekBy(TimeSpan.FromSeconds(-10));
-    private void OnForwardClick(object? sender, RoutedEventArgs e) => SeekBy(TimeSpan.FromSeconds(10));
+    private void OnRewindClick(object? sender, RoutedEventArgs e) { singleClickTimer.Stop(); SeekBy(TimeSpan.FromSeconds(-10)); }
+    private void OnForwardClick(object? sender, RoutedEventArgs e) { singleClickTimer.Stop(); SeekBy(TimeSpan.FromSeconds(10)); }
     private void OnStopClick(object? sender, RoutedEventArgs e)
     {
         singleClickTimer.Stop();
         Execute(p => p.Stop());
     }
-    private void OnLoopClick(object? sender, RoutedEventArgs e) => Execute(p => p.IsLooping = !p.IsLooping);
-    private void OnMuteClick(object? sender, RoutedEventArgs e) => Execute(p => p.IsMuted = !p.IsMuted);
+    private void OnLoopClick(object? sender, RoutedEventArgs e) { singleClickTimer.Stop(); Execute(p => p.IsLooping = !p.IsLooping, clearError: false); }
+    private void OnMuteClick(object? sender, RoutedEventArgs e) { singleClickTimer.Stop(); Execute(p => p.IsMuted = !p.IsMuted, clearError: false); }
     private void OnFullScreenClick(object? sender, RoutedEventArgs e)
     {
         singleClickTimer.Stop();
@@ -508,6 +534,7 @@ public class VideoPlayerControl : TemplatedControl
 
     private void OnSpeedClick(object? sender, RoutedEventArgs e)
     {
+        singleClickTimer.Stop();
         if (speedButton is null || Player is null) return;
         speedFlyout ??= CreateSpeedFlyout();
         PopulateSpeedFlyout(speedFlyout);
@@ -561,7 +588,7 @@ public class VideoPlayerControl : TemplatedControl
             };
             optionButton.Click += (_, _) =>
             {
-                Execute(p => p.PlaybackRate = rate);
+                Execute(p => p.PlaybackRate = rate, clearError: false);
                 flyout.Hide();
             };
             panel.Children.Add(optionButton);
@@ -587,6 +614,10 @@ public class VideoPlayerControl : TemplatedControl
     private void OnSpeedFlyoutClosed(object? sender, EventArgs e)
     {
         speedFlyoutOpen = false;
+        seeking = false;
+        suppressSeekUntilRelease = false;
+        changingVolume = false;
+        keyboardNavigation = false;
         ScheduleHide();
     }
 
@@ -601,7 +632,7 @@ public class VideoPlayerControl : TemplatedControl
                 fullScreenRequested.Invoke(this, EventArgs.Empty);
             e.Handled = true;
         }
-        else if (e.ClickCount == 1 && IsPlayerReady(Player))
+        else if (IsPlayerReady(Player) && (e.ClickCount == 1 || fullScreenRequested is null))
         {
             if (fullScreenRequested is not null)
             {
@@ -666,6 +697,7 @@ public class VideoPlayerControl : TemplatedControl
 
     private void OnToolbarLostFocus(object? sender, RoutedEventArgs e) => Dispatcher.UIThread.Post(() =>
     {
+        if (!this.IsAttachedToVisualTree()) return;
         if (toolbar is not { IsKeyboardFocusWithin: true })
         {
             keyboardNavigation = false;
@@ -675,6 +707,8 @@ public class VideoPlayerControl : TemplatedControl
 
     private void OnSeekPointerPressedTunnel(object? sender, PointerPressedEventArgs e)
     {
+        singleClickTimer.Stop();
+        suppressSeekUntilRelease = false;
         seeking = true;
         RevealControls();
     }
@@ -686,6 +720,7 @@ public class VideoPlayerControl : TemplatedControl
 
     private void OnVolumePointerPressedTunnel(object? sender, PointerPressedEventArgs e)
     {
+        singleClickTimer.Stop();
         changingVolume = true;
         hideTimer.Stop();
     }
@@ -696,6 +731,7 @@ public class VideoPlayerControl : TemplatedControl
     private void OnSeekPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
         if (e.Property != RangeBase.ValueProperty || updating || seekSlider is null) return;
+        if (suppressSeekUntilRelease) return;
         if (seeking && Player?.Duration is { } total)
             SetPositionText(TimeSpan.FromSeconds(total.TotalSeconds * seekSlider.Value));
         else
@@ -705,7 +741,7 @@ public class VideoPlayerControl : TemplatedControl
     private void OnVolumePropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
         if (e.Property == RangeBase.ValueProperty && !updating && volumeSlider is not null)
-            Execute(p => p.Volume = volumeSlider.Value);
+            Execute(p => p.Volume = volumeSlider.Value, clearError: false);
     }
 
     private void OnHideTimerTick(object? sender, EventArgs e)
@@ -736,7 +772,14 @@ public class VideoPlayerControl : TemplatedControl
 
     private void OnPlayerPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(IVideoPlayer.Source)) seeking = false;
+        if (e.PropertyName == nameof(IVideoPlayer.Source))
+        {
+            if (seeking)
+            {
+                seeking = false;
+                suppressSeekUntilRelease = true;
+            }
+        }
         if (e.PropertyName is null or "" or nameof(IVideoPlayer.Source) ||
             (e.PropertyName == nameof(IVideoPlayer.State) && Player?.State != VideoPlaybackState.Failed))
             errorMessage = null;
@@ -768,29 +811,45 @@ public class VideoPlayerControl : TemplatedControl
     private void TogglePlayPause()
     {
         singleClickTimer.Stop();
-        Execute(p => { if (p.State == VideoPlaybackState.Playing) p.Pause(); else p.Play(); });
+        Execute(p =>
+        {
+            if (p.State == VideoPlaybackState.Playing)
+            {
+                if (p.CanPause) p.Pause();
+            }
+            else
+            {
+                p.Play();
+            }
+        });
     }
 
     private void SeekBy(TimeSpan delta)
     {
-        if (Player?.Duration is not { TotalSeconds: > 0 } total) return;
+        if (!IsPlayerReady(Player) || Player is not { CanSeek: true, Duration: { TotalSeconds: > 0 } total }) return;
         var target = Player.Position + delta;
         if (target < TimeSpan.Zero) target = TimeSpan.Zero;
         else if (target > total) target = total;
         Execute(p => p.Seek(target));
     }
 
-    private void Execute(Action<IVideoPlayer> action)
+    private void Execute(Action<IVideoPlayer> action, bool clearError = true)
     {
         if (Player is not { } player) return;
-        try { errorMessage = null; action(player); RefreshControls(); }
+        try
+        {
+            if (clearError) errorMessage = null;
+            action(player);
+            RefreshControls();
+        }
         catch (Exception ex) { ReportError(new VideoErrorEventArgs(ex.Message, ex)); }
         RevealControls();
     }
 
     private void FinishSeek()
     {
-        if (!seeking) return;
+        suppressSeekUntilRelease = false;
+        if (!seeking || !this.IsAttachedToVisualTree()) return;
         seeking = false;
         SeekToSlider();
     }
@@ -803,7 +862,7 @@ public class VideoPlayerControl : TemplatedControl
 
     private void SeekToSlider()
     {
-        if (seekSlider is not null && Player?.Duration is { TotalSeconds: > 0 } total)
+        if (seekSlider is not null && IsPlayerReady(Player) && Player is { CanSeek: true, Duration: { TotalSeconds: > 0 } total })
             Execute(p => p.Seek(TimeSpan.FromSeconds(total.TotalSeconds * seekSlider.Value)));
     }
 
@@ -847,8 +906,8 @@ public class VideoPlayerControl : TemplatedControl
 
         if (playButton is not null)
         {
-            playButton.IsEnabled = ready;
             var isPlaying = state == VideoPlaybackState.Playing;
+            playButton.IsEnabled = ready && (!isPlaying || player?.CanPause == true);
             SetIcon(playButton,
                 isPlaying ? PauseIconGeometry : PlayIconGeometry,
                 isPlaying ? 14 : 15,
@@ -919,7 +978,9 @@ public class VideoPlayerControl : TemplatedControl
         {
             if (errorMessage is not null)
                 statusText.Text = FormatLoc("Video.Error", "Error: {0}", errorMessage);
-            else if (state != VideoPlaybackState.Failed)
+            else if (state == VideoPlaybackState.Failed)
+                statusText.Text = FormatLoc("Video.Error", "Error: {0}", Loc("Video.PlaybackFailed", "Playback failed."));
+            else
                 statusText.Text = state == VideoPlaybackState.Opening && player is not null && bufferingIndicator is null
                     ? FormatLoc("Video.Loading", "Loading... {0}", player.BufferingProgress.ToString("P0"))
                     : string.Empty;
@@ -979,8 +1040,13 @@ public class VideoPlayerControl : TemplatedControl
         durationText.Text = value is { } d ? FormatTime(d) : "--:--";
     }
 
-    private static string FormatTime(TimeSpan value) =>
-        value.TotalHours >= 1 ? $"{(int)value.TotalHours}:{value.Minutes:00}:{value.Seconds:00}" : $"{value.Minutes:00}:{value.Seconds:00}";
+    private static string FormatTime(TimeSpan value)
+    {
+        if (value < TimeSpan.Zero) value = TimeSpan.Zero;
+        return value.TotalHours >= 1
+            ? $"{(int)value.TotalHours}:{value.Minutes:00}:{value.Seconds:00}"
+            : $"{value.Minutes:00}:{value.Seconds:00}";
+    }
 
     private static string FormatSpeed(double rate) =>
         Math.Abs(rate - Math.Round(rate)) < 0.01
@@ -1041,7 +1107,7 @@ public class VideoPlayerControl : TemplatedControl
     private void ScheduleHide()
     {
         hideTimer.Stop();
-        if (AutoHideControls && Player?.State == VideoPlaybackState.Playing && !seeking && !changingVolume && !keyboardNavigation && !speedFlyoutOpen)
+        if (this.IsAttachedToVisualTree() && AutoHideControls && Player?.State == VideoPlaybackState.Playing && !seeking && !changingVolume && !keyboardNavigation && !speedFlyoutOpen)
             hideTimer.Start();
     }
 }

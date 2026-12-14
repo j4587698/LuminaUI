@@ -39,16 +39,22 @@ public sealed class VideoView : Decorator
         base.OnPropertyChanged(change);
         if (change.Property == PlayerProperty)
         {
+            Exception? disposeError = null;
             if (change.OldValue is IVideoPlayer old)
             {
                 DetachSurface(old);
                 if (AutoDisposePlayer)
-                    old.Dispose();
+                {
+                    try { old.Dispose(); }
+                    catch (Exception ex) { disposeError = ex; }
+                }
             }
             if (change.NewValue is IVideoPlayer current && this.IsAttachedToVisualTree())
             {
                 AttachSurface(current);
             }
+            if (disposeError is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(disposeError).Throw();
         }
         else if (change.Property == BoundsProperty || change.Property == StretchProperty)
         {
@@ -71,7 +77,7 @@ public sealed class VideoView : Decorator
     {
         if (AutoDisposePlayer)
         {
-            Player = null;
+            SetCurrentValue(PlayerProperty, null);
         }
         else if (Player is { } current)
         {
@@ -85,17 +91,35 @@ public sealed class VideoView : Decorator
     private void AttachSurface(IVideoPlayer player)
     {
         if (surfaceAttached) return;
-        surfaceAttached = true;
-        player.FrameChanged += OnFrameChanged;
-        if (player is IVisualVideoPlayer visual)
+        bool visualAttached = false;
+        bool compositionAttached = false;
+        try
         {
-            Child = visual.CreateVideoVisual();
-            visual.SetVideoStretch(Stretch);
+            if (player is IVisualVideoPlayer visual)
+            {
+                Child = visual.CreateVideoVisual();
+                visualAttached = true;
+                visual.SetVideoStretch(Stretch);
+            }
+            if (player is ICompositionVideoPlayer composition)
+            {
+                composition.AttachVideoSurface(this);
+                compositionAttached = true;
+                composition.UpdateVideoSurfaceLayout(Bounds.Size, Stretch);
+            }
+            player.FrameChanged += OnFrameChanged;
+            surfaceAttached = true;
         }
-        if (player is ICompositionVideoPlayer composition)
+        catch
         {
-            composition.AttachVideoSurface(this);
-            composition.UpdateVideoSurfaceLayout(Bounds.Size, Stretch);
+            if (compositionAttached)
+                (player as ICompositionVideoPlayer)?.DetachVideoSurface();
+            if (visualAttached)
+            {
+                Child = null;
+                (player as IVisualVideoPlayer)?.DetachVideoVisual();
+            }
+            throw;
         }
     }
 
@@ -112,7 +136,10 @@ public sealed class VideoView : Decorator
     public override void Render(DrawingContext context)
     {
         base.Render(context);
-        if (Player?.Frame is not { } frame || Bounds.Width <= 0 || Bounds.Height <= 0) return;
+        if (Bounds.Width <= 0 || Bounds.Height <= 0) return;
+        // Fill transparent hit-test surface so clicks/double-clicks work across GPU backends and letterbox regions.
+        context.FillRectangle(Brushes.Transparent, new Rect(Bounds.Size));
+        if (Player?.Frame is not { } frame) return;
         var source = new Rect(frame.Size);
         var scale = Stretch.CalculateSize(Bounds.Size, frame.Size);
         var destination = new Rect((Bounds.Width - scale.Width) / 2, (Bounds.Height - scale.Height) / 2, scale.Width, scale.Height);
