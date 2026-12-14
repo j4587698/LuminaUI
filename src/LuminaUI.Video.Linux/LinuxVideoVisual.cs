@@ -12,11 +12,17 @@ namespace LuminaUI.Video.Linux;
 /// </summary>
 internal sealed class LinuxVideoVisual : OpenGlControlBase
 {
+    private static readonly TimeSpan GlInitFallbackTimeout = TimeSpan.FromMilliseconds(750);
+
     private readonly LinuxVideoPlayer owner;
     private int renderQueued;
     private double renderScaling = 1.0;
-    private bool glInitialized;
+    private volatile bool glInitialized;
+    private volatile bool glInitAttempted;
+    private volatile bool stopped;
     private bool isHeadless;
+    private TopLevel? attachedTopLevel;
+    private DispatcherTimer? glFallbackTimer;
 
     public LinuxVideoVisual(LinuxVideoPlayer owner)
     {
@@ -26,15 +32,26 @@ internal sealed class LinuxVideoVisual : OpenGlControlBase
 
     public bool IsGlActive => glInitialized;
 
+    internal void MarkGlInitialized()
+    {
+        glInitialized = true;
+    }
+
+    internal void StopForDispose()
+    {
+        stopped = true;
+        StopGlFallbackTimer();
+    }
+
     public void NotifyFrameReady()
     {
-        if (!glInitialized) return;
+        if (!glInitialized || stopped) return;
         if (Interlocked.Exchange(ref renderQueued, 1) == 0)
         {
             Dispatcher.UIThread.Post(() =>
             {
                 Interlocked.Exchange(ref renderQueued, 0);
-                if (glInitialized)
+                if (glInitialized && !stopped)
                     RequestNextFrameRendering();
             }, DispatcherPriority.Render);
         }
@@ -42,30 +59,51 @@ internal sealed class LinuxVideoVisual : OpenGlControlBase
 
     public void RequestRepaint()
     {
-        if (glInitialized)
+        if (glInitialized && !stopped)
             RequestNextFrameRendering();
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
-        var topLevel = TopLevel.GetTopLevel(this);
-        renderScaling = topLevel?.RenderScaling ?? 1.0;
-        var platformName = topLevel?.PlatformImpl?.GetType().FullName;
+        if (attachedTopLevel is not null)
+            attachedTopLevel.ScalingChanged -= OnTopLevelScalingChanged;
+
+        attachedTopLevel = TopLevel.GetTopLevel(this);
+        if (attachedTopLevel is not null)
+            attachedTopLevel.ScalingChanged += OnTopLevelScalingChanged;
+
+        renderScaling = attachedTopLevel?.RenderScaling ?? 1.0;
+        var platformName = attachedTopLevel?.PlatformImpl?.GetType().FullName;
         isHeadless = platformName is not null && platformName.Contains("Headless", StringComparison.OrdinalIgnoreCase);
 
         if (isHeadless)
         {
             owner.ActivateSoftwareRenderer();
         }
+        else if (!glInitialized && !glInitAttempted && !stopped)
+        {
+            StartGlFallbackTimer();
+        }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        StopGlFallbackTimer();
+        if (attachedTopLevel is not null)
+        {
+            attachedTopLevel.ScalingChanged -= OnTopLevelScalingChanged;
+            attachedTopLevel = null;
+        }
+        base.OnDetachedFromVisualTree(e);
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        if (change.Property == BoundsProperty && glInitialized)
+        if (change.Property == BoundsProperty && glInitialized && !stopped)
         {
-            renderScaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? renderScaling;
+            renderScaling = attachedTopLevel?.RenderScaling ?? TopLevel.GetTopLevel(this)?.RenderScaling ?? renderScaling;
             RequestNextFrameRendering();
         }
     }
@@ -73,10 +111,13 @@ internal sealed class LinuxVideoVisual : OpenGlControlBase
     protected override void OnOpenGlInit(GlInterface gl)
     {
         base.OnOpenGlInit(gl);
-        if (isHeadless)
+        glInitAttempted = true;
+        Dispatcher.UIThread.Post(StopGlFallbackTimer, DispatcherPriority.Normal);
+
+        if (isHeadless || stopped)
             return;
 
-        renderScaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
+        renderScaling = attachedTopLevel?.RenderScaling ?? TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
         if (owner.AttachOpenGlRenderer(gl, this))
         {
             glInitialized = true;
@@ -84,18 +125,23 @@ internal sealed class LinuxVideoVisual : OpenGlControlBase
         }
         else
         {
-            owner.ActivateSoftwareRenderer();
+            glInitialized = false;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!stopped)
+                    owner.ActivateSoftwareRenderer();
+            }, DispatcherPriority.Normal);
         }
     }
 
     protected override void OnOpenGlRender(GlInterface gl, int fb)
     {
-        if (!glInitialized)
+        if (!glInitialized || stopped)
             return;
 
         var pixelWidth = Math.Max(1, (int)Math.Round(Bounds.Width * renderScaling));
         var pixelHeight = Math.Max(1, (int)Math.Round(Bounds.Height * renderScaling));
-        owner.RenderOpenGlFrame(gl, fb, pixelWidth, pixelHeight);
+        owner.RenderOpenGlFrame(gl, this, fb, pixelWidth, pixelHeight);
     }
 
     protected override void OnOpenGlDeinit(GlInterface gl)
@@ -103,5 +149,35 @@ internal sealed class LinuxVideoVisual : OpenGlControlBase
         glInitialized = false;
         owner.DetachOpenGlRenderer(this);
         base.OnOpenGlDeinit(gl);
+    }
+
+    private void OnTopLevelScalingChanged(object? sender, EventArgs e)
+    {
+        renderScaling = attachedTopLevel?.RenderScaling ?? renderScaling;
+        if (glInitialized && !stopped)
+            RequestNextFrameRendering();
+    }
+
+    private void StartGlFallbackTimer()
+    {
+        StopGlFallbackTimer();
+        glFallbackTimer = new DispatcherTimer { Interval = GlInitFallbackTimeout };
+        glFallbackTimer.Tick += OnGlFallbackTimerTick;
+        glFallbackTimer.Start();
+    }
+
+    private void StopGlFallbackTimer()
+    {
+        if (glFallbackTimer is null) return;
+        glFallbackTimer.Stop();
+        glFallbackTimer.Tick -= OnGlFallbackTimerTick;
+        glFallbackTimer = null;
+    }
+
+    private void OnGlFallbackTimerTick(object? sender, EventArgs e)
+    {
+        StopGlFallbackTimer();
+        if (!stopped && !glInitialized && !glInitAttempted && attachedTopLevel is not null)
+            owner.ActivateSoftwareRenderer();
     }
 }

@@ -126,6 +126,7 @@ internal static unsafe class MpvNative
     {
         public IntPtr GetProcAddress;
         public IntPtr GetProcAddressCtx;
+        public IntPtr ExtraExts;
     }
 
     [StructLayout(LayoutKind.Sequential)]

@@ -34,7 +34,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private IntPtr swRenderCtx;
     private GlInterface? activeGl;
     private LinuxVideoVisual? visual;
-    private LinuxVideoVisual? glVisual;
+    private volatile LinuxVideoVisual? glVisual;
 
     // Pinned delegate references so GC never collects native callbacks.
     private readonly MpvNative.MpvWakeupCallbackFn wakeupCallback;
@@ -70,7 +70,9 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private bool stopRequested;
     private bool fileLoadedInMpv;
     private bool loadInFlight;
+    private bool awaitingStartFile;
     private bool pendingPlayAfterRendererInit;
+    private TimeSpan? pendingSeekPosition;
     private bool disposed;
     private bool pendingMpvDestroyOnGlDeinit;
 
@@ -192,6 +194,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         set
         {
             ThrowIfDisposed();
+            if (!double.IsFinite(value)) throw new ArgumentOutOfRangeException(nameof(value));
             var clamped = Math.Clamp(value, 0, 1);
             if (Math.Abs(volume - clamped) < 0.0001) return;
             volume = clamped;
@@ -266,6 +269,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
     void IVisualVideoPlayer.DetachVideoVisual()
     {
+        visual?.StopForDispose();
         visual = null;
     }
 
@@ -280,6 +284,12 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
         EnsureRenderContextForPlayback();
 
+        if ((state == VideoPlaybackState.Playing && fileLoadedInMpv) ||
+            (state == VideoPlaybackState.Opening && (loadInFlight || pendingPlayAfterRendererInit)))
+        {
+            return;
+        }
+
         if (state == VideoPlaybackState.Paused && fileLoadedInMpv)
         {
             MpvNative.SetFlag(mpv, "pause", false);
@@ -287,7 +297,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             return;
         }
 
-        if (state == VideoPlaybackState.Paused && loadInFlight)
+        if (state == VideoPlaybackState.Paused && (loadInFlight || pendingPlayAfterRendererInit))
         {
             MpvNative.SetFlag(mpv, "pause", false);
             SetState(VideoPlaybackState.Opening);
@@ -308,6 +318,8 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         stopRequested = false;
         fileLoadedInMpv = false;
         loadInFlight = false;
+        awaitingStartFile = false;
+        activeEntryId = -1;
         SetState(VideoPlaybackState.Opening);
 
         bool hasRenderContext;
@@ -344,11 +356,13 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (err < 0)
         {
             loadInFlight = false;
+            awaitingStartFile = false;
             Fail($"libmpv could not start playback: {MpvNative.GetErrorString(err)}", null, VideoErrorCode.NetworkOrLoadFailed);
         }
         else
         {
             loadInFlight = true;
+            awaitingStartFile = true;
         }
     }
 
@@ -366,6 +380,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     {
         ThrowIfDisposed();
         pendingPlayAfterRendererInit = false;
+        pendingSeekPosition = null;
         if (source is null)
         {
             SetState(VideoPlaybackState.Empty);
@@ -376,8 +391,10 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         stopRequested = true;
         fileLoadedInMpv = false;
         loadInFlight = false;
+        awaitingStartFile = false;
         activeEntryId = -1;
         MpvNative.Command(mpv, "stop");
+        DrainPendingMpvEventsDiscarded();
         ClearSoftwareFrame();
         SetPosition(TimeSpan.Zero);
         SetBufferingProgress(0);
@@ -394,12 +411,24 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (duration is { } d && clamped > d)
             clamped = d;
 
-        if (!fileLoadedInMpv && state is VideoPlaybackState.Stopped or VideoPlaybackState.Failed)
+        if (!fileLoadedInMpv)
         {
-            SetPosition(clamped);
-            return;
+            if (loadInFlight || pendingPlayAfterRendererInit)
+            {
+                pendingSeekPosition = clamped;
+                SetPosition(clamped);
+                return;
+            }
+            if (state is VideoPlaybackState.Stopped or VideoPlaybackState.Failed or VideoPlaybackState.Ended)
+            {
+                pendingSeekPosition = clamped;
+                SetPosition(clamped);
+                if (state == VideoPlaybackState.Ended) SetState(VideoPlaybackState.Paused);
+                return;
+            }
         }
 
+        pendingSeekPosition = null;
         var secondsText = clamped.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture);
         if (state == VideoPlaybackState.Ended)
         {
@@ -418,16 +447,21 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     {
         lock (renderLock)
         {
-            if (disposed || mpv == IntPtr.Zero)
+            if (disposed || mpv == IntPtr.Zero || !ReferenceEquals(visual, ownerVisual))
                 return false;
 
-            FreeSoftwareRenderContextLocked();
             if (glRenderCtx != IntPtr.Zero)
             {
+                // Never free a different visual's OpenGL render context on this GL context.
+                if (!ReferenceEquals(glVisual, ownerVisual))
+                    return false;
+
                 MpvNative.mpv_render_context_set_update_callback(glRenderCtx, IntPtr.Zero, IntPtr.Zero);
                 MpvNative.mpv_render_context_free(glRenderCtx);
                 glRenderCtx = IntPtr.Zero;
             }
+
+            FreeSoftwareRenderContextLocked();
 
             activeGl = gl;
             glVisual = ownerVisual;
@@ -439,6 +473,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 {
                     GetProcAddress = Marshal.GetFunctionPointerForDelegate(getProcAddressCallback),
                     GetProcAddressCtx = IntPtr.Zero,
+                    ExtraExts = IntPtr.Zero,
                 };
 
                 var parameters = stackalloc MpvNative.MpvRenderParam[3];
@@ -472,6 +507,8 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 Marshal.FreeCoTaskMem(apiTypePtr);
             }
 
+            // Publish initialization before registering libmpv's update callback so the first frame is never dropped.
+            ownerVisual.MarkGlInitialized();
             MpvNative.mpv_render_context_set_update_callback(
                 glRenderCtx,
                 Marshal.GetFunctionPointerForDelegate(glUpdateCallback),
@@ -495,75 +532,73 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         return true;
     }
 
-    internal void RenderOpenGlFrame(GlInterface gl, int fboId, int pixelWidth, int pixelHeight)
+    internal void RenderOpenGlFrame(GlInterface gl, LinuxVideoVisual ownerVisual, int fboId, int pixelWidth, int pixelHeight)
     {
-        IntPtr ctx;
-        bool hasActiveMedia;
+        bool notifyFrameChanged = false;
+
         lock (renderLock)
         {
-            ctx = glRenderCtx;
-            hasActiveMedia = !disposed && source is not null && state is VideoPlaybackState.Opening or VideoPlaybackState.Playing or VideoPlaybackState.Paused or VideoPlaybackState.Ended;
+            if (disposed || !ReferenceEquals(glVisual, ownerVisual) || glRenderCtx == IntPtr.Zero)
+                return;
+
             activeGl = gl;
+            bool hasActiveMedia = source is not null && state is VideoPlaybackState.Opening or VideoPlaybackState.Playing or VideoPlaybackState.Paused or VideoPlaybackState.Ended;
+
+            if (!hasActiveMedia)
+            {
+                gl.ClearColor(0, 0, 0, 0);
+                gl.Clear(GlColorBufferBit);
+                return;
+            }
+
+            var ctx = glRenderCtx;
+            var flags = MpvNative.mpv_render_context_update(ctx);
+
+            var fbo = new MpvNative.MpvOpenGlFbo
+            {
+                Fbo = fboId,
+                Width = pixelWidth,
+                Height = pixelHeight,
+                InternalFormat = 0,
+            };
+            int flipY = 1;
+            int blockForTargetTime = 0;
+
+            var parameters = stackalloc MpvNative.MpvRenderParam[4];
+            parameters[0] = new MpvNative.MpvRenderParam
+            {
+                Type = MpvNative.MPV_RENDER_PARAM_OPENGL_FBO,
+                Data = (IntPtr)(&fbo),
+            };
+            parameters[1] = new MpvNative.MpvRenderParam
+            {
+                Type = MpvNative.MPV_RENDER_PARAM_FLIP_Y,
+                Data = (IntPtr)(&flipY),
+            };
+            parameters[2] = new MpvNative.MpvRenderParam
+            {
+                Type = MpvNative.MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                Data = (IntPtr)(&blockForTargetTime),
+            };
+            parameters[3] = new MpvNative.MpvRenderParam
+            {
+                Type = MpvNative.MPV_RENDER_PARAM_INVALID,
+                Data = IntPtr.Zero,
+            };
+
+            MpvNative.mpv_render_context_render(ctx, parameters);
+            MpvNative.mpv_render_context_report_swap(ctx);
+            notifyFrameChanged = (flags & MpvNative.MPV_RENDER_UPDATE_FRAME) != 0;
         }
 
-        if (ctx == IntPtr.Zero)
-            return;
-
-        if (!hasActiveMedia)
-        {
-            gl.ClearColor(0, 0, 0, 0);
-            gl.Clear(GlColorBufferBit);
-            return;
-        }
-
-        var flags = MpvNative.mpv_render_context_update(ctx);
-
-        var fbo = new MpvNative.MpvOpenGlFbo
-        {
-            Fbo = fboId,
-            Width = pixelWidth,
-            Height = pixelHeight,
-            InternalFormat = 0,
-        };
-        int flipY = 1;
-        int blockForTargetTime = 0;
-
-        var parameters = stackalloc MpvNative.MpvRenderParam[4];
-        parameters[0] = new MpvNative.MpvRenderParam
-        {
-            Type = MpvNative.MPV_RENDER_PARAM_OPENGL_FBO,
-            Data = (IntPtr)(&fbo),
-        };
-        parameters[1] = new MpvNative.MpvRenderParam
-        {
-            Type = MpvNative.MPV_RENDER_PARAM_FLIP_Y,
-            Data = (IntPtr)(&flipY),
-        };
-        parameters[2] = new MpvNative.MpvRenderParam
-        {
-            Type = MpvNative.MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-            Data = (IntPtr)(&blockForTargetTime),
-        };
-        parameters[3] = new MpvNative.MpvRenderParam
-        {
-            Type = MpvNative.MPV_RENDER_PARAM_INVALID,
-            Data = IntPtr.Zero,
-        };
-
-        MpvNative.mpv_render_context_render(ctx, parameters);
-        MpvNative.mpv_render_context_report_swap(ctx);
-
-        if ((flags & MpvNative.MPV_RENDER_UPDATE_FRAME) != 0)
+        if (notifyFrameChanged && FrameChanged is not null)
         {
             // Keep FrameChanged listeners (e.g., frame counters or diagnostics) notified on new frames without touching WriteableBitmap.
-            if (FrameChanged is not null)
+            Dispatcher.UIThread.Post(() =>
             {
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (!disposed)
-                        FrameChanged?.Invoke(this, EventArgs.Empty);
-                }, DispatcherPriority.Background);
-            }
+                if (!disposed)
+                    FrameChanged?.Invoke(this, EventArgs.Empty);
+            }, DispatcherPriority.Background);
         }
     }
 
@@ -572,8 +607,10 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         IntPtr mpvToDestroy = IntPtr.Zero;
         lock (renderLock)
         {
-            if (glVisual == ownerVisual)
-                glVisual = null;
+            if (!ReferenceEquals(glVisual, ownerVisual))
+                return;
+
+            glVisual = null;
 
             if (glRenderCtx != IntPtr.Zero)
             {
@@ -678,114 +715,143 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     {
         if (Interlocked.Exchange(ref swFrameQueued, 1) == 0)
         {
-            var gen = Volatile.Read(ref playbackGeneration);
-            Dispatcher.UIThread.Post(() => RenderSoftwareFrame(gen), DispatcherPriority.Render);
+            Dispatcher.UIThread.Post(RenderSoftwareFrame, DispatcherPriority.Render);
         }
     }
 
-    private void RenderSoftwareFrame(int expectedGeneration)
+    private void RenderSoftwareFrame()
     {
         Interlocked.Exchange(ref swFrameQueued, 0);
 
-        IntPtr ctx;
+        WriteableBitmap? newlyAllocated = null;
+        string? renderError = null;
+        bool rendered = false;
+
         lock (renderLock)
         {
-            if (disposed || swRenderCtx == IntPtr.Zero)
+            if (disposed || swRenderCtx == IntPtr.Zero || mpv == IntPtr.Zero)
                 return;
-            ctx = swRenderCtx;
+
+            var ctx = swRenderCtx;
+            var flags = MpvNative.mpv_render_context_update(ctx);
+            if ((flags & MpvNative.MPV_RENDER_UPDATE_FRAME) == 0)
+                return;
+
+            if (source is null || stopRequested || state is VideoPlaybackState.Empty or VideoPlaybackState.Stopped or VideoPlaybackState.Failed)
+                return;
+
+            if (!MpvNative.TryGetInt64(mpv, "video-params/w", out var rawW) ||
+                !MpvNative.TryGetInt64(mpv, "video-params/h", out var rawH) ||
+                rawW <= 0 || rawH <= 0)
+            {
+                return;
+            }
+
+            if (rawW > MaxDimension || rawH > MaxDimension)
+            {
+                renderError = "libmpv returned unsupported video dimensions.";
+            }
+            else
+            {
+                var width = (int)rawW;
+                var height = (int)rawH;
+                var totalBytes = (long)width * height * 4;
+                if (totalBytes <= 0 || totalBytes > MaxFrameBytes)
+                {
+                    renderError = "The libmpv video frame exceeds the 128 MiB limit.";
+                }
+                else
+                {
+                    var targetFrame = frame;
+                    if (targetFrame is null || targetFrame.PixelSize.Width != width || targetFrame.PixelSize.Height != height)
+                    {
+                        newlyAllocated = new WriteableBitmap(
+                            new PixelSize(width, height),
+                            new Vector(96, 96),
+                            PixelFormat.Bgra8888,
+                            AlphaFormat.Opaque);
+                        targetFrame = newlyAllocated;
+                    }
+
+                    using (var fb = targetFrame.Lock())
+                    {
+                        int* size = stackalloc int[2];
+                        size[0] = width;
+                        size[1] = height;
+                        nuint stride = (nuint)fb.RowBytes;
+                        var formatPtr = Marshal.StringToCoTaskMemUTF8("bgr0");
+                        try
+                        {
+                            var parameters = stackalloc MpvNative.MpvRenderParam[5];
+                            parameters[0] = new MpvNative.MpvRenderParam
+                            {
+                                Type = MpvNative.MPV_RENDER_PARAM_SW_SIZE,
+                                Data = (IntPtr)size,
+                            };
+                            parameters[1] = new MpvNative.MpvRenderParam
+                            {
+                                Type = MpvNative.MPV_RENDER_PARAM_SW_FORMAT,
+                                Data = formatPtr,
+                            };
+                            parameters[2] = new MpvNative.MpvRenderParam
+                            {
+                                Type = MpvNative.MPV_RENDER_PARAM_SW_STRIDE,
+                                Data = (IntPtr)(&stride),
+                            };
+                            parameters[3] = new MpvNative.MpvRenderParam
+                            {
+                                Type = MpvNative.MPV_RENDER_PARAM_SW_POINTER,
+                                Data = fb.Address,
+                            };
+                            parameters[4] = new MpvNative.MpvRenderParam
+                            {
+                                Type = MpvNative.MPV_RENDER_PARAM_INVALID,
+                                Data = IntPtr.Zero,
+                            };
+
+                            var err = MpvNative.mpv_render_context_render(ctx, parameters);
+                            if (err < 0)
+                            {
+                                renderError = $"libmpv failed to render video frame ({MpvNative.GetErrorString(err)}).";
+                            }
+                            else
+                            {
+                                rendered = true;
+                            }
+                        }
+                        finally
+                        {
+                            Marshal.FreeCoTaskMem(formatPtr);
+                        }
+                    }
+
+                    if (rendered)
+                        MpvNative.mpv_render_context_report_swap(ctx);
+                }
+            }
         }
 
-        var flags = MpvNative.mpv_render_context_update(ctx);
-        if ((flags & MpvNative.MPV_RENDER_UPDATE_FRAME) == 0)
-            return;
-
-        if (expectedGeneration != playbackGeneration || source is null || state is VideoPlaybackState.Empty or VideoPlaybackState.Stopped or VideoPlaybackState.Failed)
-            return;
-
-        if (!MpvNative.TryGetInt64(mpv, "video-params/w", out var rawW) ||
-            !MpvNative.TryGetInt64(mpv, "video-params/h", out var rawH) ||
-            rawW <= 0 || rawH <= 0)
+        if (renderError is not null)
         {
+            newlyAllocated?.Dispose();
+            Fail(renderError, null, VideoErrorCode.RenderFailed);
             return;
         }
 
-        if (rawW > MaxDimension || rawH > MaxDimension)
+        if (!rendered)
         {
-            Fail("libmpv returned unsupported video dimensions.", null, VideoErrorCode.RenderFailed);
+            newlyAllocated?.Dispose();
             return;
         }
 
-        var width = (int)rawW;
-        var height = (int)rawH;
-        var totalBytes = (long)width * height * 4;
-        if (totalBytes <= 0 || totalBytes > MaxFrameBytes)
-        {
-            Fail("The libmpv video frame exceeds the 128 MiB limit.", null, VideoErrorCode.RenderFailed);
-            return;
-        }
-
-        if (frame is null || frame.PixelSize.Width != width || frame.PixelSize.Height != height)
+        if (newlyAllocated is not null)
         {
             var oldFrame = frame;
-            frame = new WriteableBitmap(
-                new PixelSize(width, height),
-                new Vector(96, 96),
-                PixelFormat.Bgra8888,
-                AlphaFormat.Opaque);
+            frame = newlyAllocated;
             oldFrame?.Dispose();
             OnPropertyChanged(nameof(Frame));
         }
 
-        using (var fb = frame.Lock())
-        {
-            int* size = stackalloc int[2];
-            size[0] = width;
-            size[1] = height;
-            nuint stride = (nuint)fb.RowBytes;
-            var formatPtr = Marshal.StringToCoTaskMemUTF8("bgr0");
-            try
-            {
-                var parameters = stackalloc MpvNative.MpvRenderParam[5];
-                parameters[0] = new MpvNative.MpvRenderParam
-                {
-                    Type = MpvNative.MPV_RENDER_PARAM_SW_SIZE,
-                    Data = (IntPtr)size,
-                };
-                parameters[1] = new MpvNative.MpvRenderParam
-                {
-                    Type = MpvNative.MPV_RENDER_PARAM_SW_FORMAT,
-                    Data = formatPtr,
-                };
-                parameters[2] = new MpvNative.MpvRenderParam
-                {
-                    Type = MpvNative.MPV_RENDER_PARAM_SW_STRIDE,
-                    Data = (IntPtr)(&stride),
-                };
-                parameters[3] = new MpvNative.MpvRenderParam
-                {
-                    Type = MpvNative.MPV_RENDER_PARAM_SW_POINTER,
-                    Data = fb.Address,
-                };
-                parameters[4] = new MpvNative.MpvRenderParam
-                {
-                    Type = MpvNative.MPV_RENDER_PARAM_INVALID,
-                    Data = IntPtr.Zero,
-                };
-
-                var err = MpvNative.mpv_render_context_render(ctx, parameters);
-                if (err < 0)
-                {
-                    Fail($"libmpv failed to render video frame ({MpvNative.GetErrorString(err)}).", null, VideoErrorCode.RenderFailed);
-                    return;
-                }
-            }
-            finally
-            {
-                Marshal.FreeCoTaskMem(formatPtr);
-            }
-        }
-
-        MpvNative.mpv_render_context_report_swap(ctx);
         FrameChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -820,17 +886,27 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                     {
                         var startData = (MpvNative.MpvEventStartFile*)ev->Data;
                         activeEntryId = startData->PlaylistEntryId;
+                        awaitingStartFile = false;
                     }
                     break;
 
                 case MpvNative.MPV_EVENT_FILE_LOADED:
-                    if (source is not null && !stopRequested)
+                    if (source is not null && !stopRequested && !awaitingStartFile && activeEntryId != -1)
                     {
                         fileLoadedInMpv = true;
                         loadInFlight = false;
+                        if (pendingSeekPosition is { } seekTarget)
+                        {
+                            pendingSeekPosition = null;
+                            var seekText = seekTarget.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture);
+                            MpvNative.Command(mpv, "seek", seekText, "absolute");
+                            SetPosition(seekTarget);
+                        }
                         RefreshDurationAndPosition();
+                        if (disposed || stopRequested || source is null) return;
                         if (state == VideoPlaybackState.Opening)
                             SetState(VideoPlaybackState.Playing);
+                        if (disposed || stopRequested || source is null) return;
                         if (!openedForCurrentSource)
                         {
                             openedForCurrentSource = true;
@@ -875,7 +951,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             return;
 
         var endData = (MpvNative.MpvEventEndFile*)data;
-        if (activeEntryId != -1 && endData->PlaylistEntryId != activeEntryId)
+        if (activeEntryId == -1 || endData->PlaylistEntryId != activeEntryId)
             return;
 
         if (endData->Reason == MpvNative.MPV_END_FILE_REASON_STOP || stopRequested)
@@ -885,6 +961,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             fileLoadedInMpv = false;
             loadInFlight = false;
+            awaitingStartFile = false;
             var (code, message) = ClassifyMpvError(endData->Error, lastErrorLog);
             Fail(message, null, code);
             return;
@@ -894,9 +971,12 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             fileLoadedInMpv = false;
             loadInFlight = false;
+            awaitingStartFile = false;
             if (duration is { } d)
                 SetPosition(d);
+            if (disposed || stopRequested || source is null) return;
             SetState(VideoPlaybackState.Ended);
+            if (disposed || stopRequested || source is null) return;
             Ended?.Invoke(this, EventArgs.Empty);
         }
     }
@@ -963,7 +1043,9 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 {
                     if (duration is { } d)
                         SetPosition(d);
+                    if (disposed || stopRequested || source is null) return;
                     SetState(VideoPlaybackState.Ended);
+                    if (disposed || stopRequested || source is null) return;
                     Ended?.Invoke(this, EventArgs.Empty);
                 }
                 break;
@@ -1032,13 +1114,16 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         playbackGeneration++;
         stopRequested = true;
         pendingPlayAfterRendererInit = false;
+        pendingSeekPosition = null;
         fileLoadedInMpv = false;
         loadInFlight = false;
+        awaitingStartFile = false;
         openedForCurrentSource = false;
         activeEntryId = -1;
         lastErrorLog = null;
 
         MpvNative.Command(mpv, "stop");
+        DrainPendingMpvEventsDiscarded();
         ClearSoftwareFrame();
         SetDuration(null);
         SetPosition(TimeSpan.Zero);
@@ -1180,12 +1265,31 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
     }
 
+    private void DrainPendingMpvEventsDiscarded()
+    {
+        if (mpv == IntPtr.Zero) return;
+        while (true)
+        {
+            var ev = MpvNative.mpv_wait_event(mpv, 0);
+            if (ev == null || ev->EventId == MpvNative.MPV_EVENT_NONE)
+                break;
+        }
+    }
+
     private void Fail(string message, Exception? exception, VideoErrorCode code = VideoErrorCode.Unknown)
     {
         playbackGeneration++;
         pendingPlayAfterRendererInit = false;
+        pendingSeekPosition = null;
         fileLoadedInMpv = false;
         loadInFlight = false;
+        awaitingStartFile = false;
+        activeEntryId = -1;
+        if (mpv != IntPtr.Zero)
+        {
+            MpvNative.Command(mpv, "stop");
+            DrainPendingMpvEventsDiscarded();
+        }
         SetState(VideoPlaybackState.Failed);
         Error?.Invoke(this, new VideoErrorEventArgs(message, exception, code));
     }
@@ -1238,6 +1342,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         playbackGeneration++;
         positionTimer.Stop();
         positionTimer.Tick -= OnPositionTimerTick;
+        visual?.StopForDispose();
 
         IntPtr mpvToDestroy = IntPtr.Zero;
         lock (renderLock)
