@@ -61,10 +61,10 @@ internal sealed class GpuVideoSurface(
     private uint width, height;
     private int generation;
     private int nextSlotIndex;
-    private bool reallocating, closed;
+    private bool reallocating, resetPending, closed;
 
     public bool IsReady { get; private set; }
-    public bool CanSubmit => IsReady && !closed && !reallocating && (target is null || HasIdleSlot());
+    public bool CanSubmit => IsReady && !closed && !reallocating && !resetPending && (target is null || HasIdleSlot());
 
     [DllImport("d3d11.dll", ExactSpelling = true)]
     private static extern int CreateDirect3D11SurfaceFromDXGISurface(IntPtr source, out IntPtr surface);
@@ -146,7 +146,7 @@ internal sealed class GpuVideoSurface(
         if (target is null || width != newWidth || height != newHeight)
         {
             reallocating = true;
-            lifecycleOperation = ReallocateAndSubmitAsync(player, newWidth, newHeight, current);
+            EnqueueLifecycle(() => ReallocateAndSubmitAsync(player, newWidth, newHeight, current));
             return;
         }
 
@@ -160,17 +160,25 @@ internal sealed class GpuVideoSurface(
             {
                 IsReady = false;
                 failed(ex);
-                lifecycleOperation = ReleaseFramesAsync();
+                if (!closed)
+                    EnqueueLifecycle(CleanupCoreAsync);
             }
         }
     }
 
     private async Task ReallocateAndSubmitAsync(MediaPlayer player, uint newWidth, uint newHeight, int current)
     {
+        bool shouldNotifyRetry = false;
+        reallocating = true;
         try
         {
             await ReleaseFramesAsync();
-            if (closed || current != generation) return;
+            if (closed || current != generation)
+            {
+                resetPending = false;
+                shouldNotifyRetry = !closed && IsReady;
+                return;
+            }
 
             width = newWidth;
             height = newHeight;
@@ -221,6 +229,8 @@ internal sealed class GpuVideoSurface(
             if (closed || current != generation)
             {
                 await ReleaseFramesAsync();
+                resetPending = false;
+                shouldNotifyRetry = !closed && IsReady;
                 return;
             }
 
@@ -228,25 +238,34 @@ internal sealed class GpuVideoSurface(
             visual!.Surface = drawing;
             nextSlotIndex = 0;
             Resize();
+            resetPending = false;
             reallocating = false;
 
             SubmitIntoAvailableSlot(player, current);
         }
         catch (Exception ex)
         {
-            reallocating = false;
+            reallocating = true;
             if (!closed && current == generation)
             {
                 IsReady = false;
                 failed(ex);
             }
             try { await ReleaseFramesAsync(); }
-            catch (Exception cleanupEx) { failed(cleanupEx); }
+            catch (Exception cleanupEx)
+            {
+                if (!closed) failed(cleanupEx);
+                else System.Diagnostics.Trace.TraceError("GPU frame cleanup after reallocation failure failed: {0}", cleanupEx);
+            }
         }
         finally
         {
             reallocating = false;
+            if (closed) resetPending = false;
         }
+
+        if (shouldNotifyRetry && !closed && !resetPending && IsReady)
+            frameCompleted();
     }
 
     private void SubmitIntoAvailableSlot(MediaPlayer player, int current)
@@ -303,7 +322,8 @@ internal sealed class GpuVideoSurface(
 
         acquiredSlot.Busy = true;
         nextSlotIndex = (acquiredIndex + 1) % SlotCount;
-        acquiredSlot.InFlight = HandOffSlotAsync(acquiredSlot, drawing, current);
+        var inFlight = HandOffSlotAsync(acquiredSlot, drawing, current);
+        acquiredSlot.InFlight = inFlight.IsCompleted ? Task.CompletedTask : inFlight;
     }
 
     private async Task HandOffSlotAsync(SharedSlot slot, CompositionDrawingSurface targetDrawing, int current)
@@ -325,14 +345,15 @@ internal sealed class GpuVideoSurface(
         finally
         {
             slot.Busy = false;
-            if ((closed || current != generation || !IsReady) && !AnySlotBusy() && !reallocating)
+            // Clear InFlight before enqueuing cleanup so SharedSlot.DisposeAsync() can never await this task and self-deadlock.
+            slot.InFlight = Task.CompletedTask;
+            if (!closed && (resetPending || current != generation || !IsReady) && !AnySlotBusy() && !reallocating)
             {
-                try { await ReleaseFramesAsync(); }
-                catch (Exception ex) { failed(ex); }
+                _ = EnqueueLifecycle(CleanupCoreAsync);
             }
         }
 
-        if (completedNormally && !closed && current == generation && IsReady)
+        if (completedNormally && !closed && !resetPending && current == generation && IsReady)
             frameCompleted();
     }
 
@@ -359,9 +380,10 @@ internal sealed class GpuVideoSurface(
     public void Reset()
     {
         generation++;
+        resetPending = true;
         if (visual is not null) visual.Surface = null;
-        if (!reallocating && !AnySlotBusy())
-            lifecycleOperation = CleanupCoreAsync();
+        if (!closed && !reallocating && !AnySlotBusy())
+            EnqueueLifecycle(CleanupCoreAsync);
     }
 
     public Task CloseAsync()
@@ -369,32 +391,57 @@ internal sealed class GpuVideoSurface(
         if (closed) return lifecycleOperation;
         closed = true;
         IsReady = false;
+        resetPending = false;
         generation++;
         ElementComposition.SetElementChildVisual(host, null);
         if (visual is not null) visual.Surface = null;
-        return lifecycleOperation = CloseAfterPendingAsync(initOperation, lifecycleOperation);
+        var pendingInit = initOperation;
+        return EnqueueLifecycle(() => CloseAfterPendingAsync(pendingInit));
     }
 
     public void Close() => _ = CloseAsync();
 
-    private async Task CloseAfterPendingAsync(Task pendingInit, Task pendingLifecycle)
+    private Task EnqueueLifecycle(Func<Task> work)
+    {
+        var previous = lifecycleOperation;
+        var next = RunAfterAsync(previous, work);
+        lifecycleOperation = next;
+        return next;
+    }
+
+    private static async Task RunAfterAsync(Task previous, Func<Task> work)
+    {
+        try { await previous; }
+        catch (Exception ex) { System.Diagnostics.Trace.TraceError("Previous GPU lifecycle operation failed: {0}", ex); }
+        await work();
+    }
+
+    private async Task CloseAfterPendingAsync(Task pendingInit)
     {
         try { await pendingInit; }
-        catch (Exception ex) { failed(ex); }
-
-        try { await pendingLifecycle; }
-        catch (Exception ex) { failed(ex); }
+        catch (Exception ex) { System.Diagnostics.Trace.TraceError("GPU init during close failed: {0}", ex); }
 
         try { await ReleaseFramesAsync(); }
-        catch (Exception ex) { failed(ex); }
+        catch (Exception ex) { System.Diagnostics.Trace.TraceError("GPU frame release during close failed: {0}", ex); }
     }
 
     private async Task CleanupCoreAsync()
     {
         reallocating = true;
         try { await ReleaseFramesAsync(); }
-        catch (Exception ex) { failed(ex); }
-        finally { reallocating = false; }
+        catch (Exception ex)
+        {
+            if (!closed) failed(ex);
+            else System.Diagnostics.Trace.TraceError("GPU cleanup failed: {0}", ex);
+        }
+        finally
+        {
+            reallocating = false;
+            resetPending = false;
+        }
+
+        if (!closed && IsReady)
+            frameCompleted();
     }
 
     private async Task ReleaseFramesAsync()
