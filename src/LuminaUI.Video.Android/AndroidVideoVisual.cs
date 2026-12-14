@@ -633,6 +633,8 @@ internal sealed class AndroidVideoVisual : Control
 
         private sealed class GlCleanupHandler : CompositionCustomVisualHandler
         {
+            public override void OnRender(ImmediateDrawingContext drawingContext) { }
+
             public override void OnMessage(object message)
             {
                 if (message is not CleanupRequest request) return;

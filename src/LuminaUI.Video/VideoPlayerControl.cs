@@ -287,8 +287,7 @@ public class VideoPlayerControl : TemplatedControl
             lastDurationSeconds = -2;
             if (change.NewValue is IVideoPlayer current)
             {
-                if (this.IsAttachedToVisualTree())
-                    SubscribePlayer(current);
+                SubscribePlayer(current);
                 if (videoView is not null)
                     videoView.Player = current;
             }
