@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using System.Reflection;
 using LuminaUI.Video;
 using LuminaUI.Video.Windows;
 using Xunit;
@@ -82,6 +83,30 @@ public class WindowsVideoPlayerTests
         await Task.Delay(1000);
         Assert.Equal(VideoPlaybackState.Empty, player.State);
         Assert.Equal(0, errors);
+    }
+
+    [AvaloniaFact]
+    public void PlayAndReleaseNotifyPauseCapabilityWithoutStateChange()
+    {
+        using var player = new WindowsVideoPlayer();
+        player.Source = new Uri("http://127.0.0.1:1/buffering.mp4");
+        // Model a previously opened source entering another native Opening interval.
+        typeof(WindowsVideoPlayer).GetField("opened", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, true);
+        typeof(WindowsVideoPlayer).GetField("pauseRequested", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, true);
+        var notifications = new List<bool>();
+        player.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(IVideoPlayer.CanPauseWhileOpening))
+                notifications.Add(player.CanPauseWhileOpening);
+        };
+
+        Assert.False(player.CanPauseWhileOpening);
+        player.Play();
+        Assert.Equal(VideoPlaybackState.Opening, player.State);
+        Assert.Contains(true, notifications);
+        notifications.Clear();
+        player.Source = null;
+        Assert.Contains(false, notifications);
     }
 
     [AvaloniaFact]

@@ -141,6 +141,53 @@ jobs:
           name: nuget-packages
           path: artifacts/packages/*
 
+  nuget-video:
+    name: Build LuminaUI.Video NuGet packages
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Install mobile and Apple workloads
+        run: dotnet workload install android ios macos
+
+      - name: Test Android cleanup coordinator
+        run: |
+          dotnet test tests/LuminaUI.Video.Android.Tests/LuminaUI.Video.Android.Tests.csproj \
+            --configuration "$CONFIGURATION" \
+            --logger "console;verbosity=normal" \
+            /p:ContinuousIntegrationBuild=true
+
+      - name: Pack LuminaUI.Video packages
+        run: |
+          mkdir -p artifacts/video-packages
+          dotnet pack src/LuminaUI.Video/LuminaUI.Video.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true
+          dotnet pack src/LuminaUI.Video.Linux/LuminaUI.Video.Linux.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true
+          dotnet pack src/LuminaUI.Video.Windows/LuminaUI.Video.Windows.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true /p:EnableWindowsTargeting=true
+          dotnet pack src/LuminaUI.Video.Android/LuminaUI.Video.Android.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true
+          dotnet pack src/LuminaUI.Video.Apple/LuminaUI.Video.Apple.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true
+          dotnet pack src/LuminaUI.Video.Package/LuminaUI.Video.Package.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true /p:EnableWindowsTargeting=true
+
+      - name: Upload video NuGet artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-video-packages
+          path: artifacts/video-packages/*
+
   demo-desktop:
     name: Build desktop demo AOT
     needs: prepare
@@ -398,6 +445,7 @@ jobs:
     needs:
       - prepare
       - nuget
+      - nuget-video
       - demo-desktop
       - demo-browser
       - demo-android
@@ -446,8 +494,8 @@ jobs:
             exit 1
           fi
 
-          packages=(artifacts/release/nuget-packages/*.nupkg)
-          symbols=(artifacts/release/nuget-packages/*.snupkg)
+          packages=(artifacts/release/nuget-*/*.nupkg)
+          symbols=(artifacts/release/nuget-*/*.snupkg)
 
           if [ ${#packages[@]} -eq 0 ]; then
             echo "No .nupkg files were produced."

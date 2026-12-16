@@ -63,4 +63,7 @@
   <data name="Video.Error" xml:space="preserve">
     <value>Error: {0}</value>
   </data>
+  <data name="Video.PlaybackFailed" xml:space="preserve">
+    <value>Playback failed.</value>
+  </data>
 </root>

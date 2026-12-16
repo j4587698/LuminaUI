@@ -59,6 +59,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private bool opened;
     private bool ended;
     private bool stopped;
+    private bool pauseRequested;
     private bool nv12Unsupported;
     private bool metalUnavailable;
     private string? metalFallbackReason;
@@ -104,13 +105,14 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             ClearBitmap();
             visual?.ClearFrame();
             source = value;
-            opened = ended = stopped = false;
+            opened = ended = stopped = pauseRequested = false;
             displayWidth = displayHeight = 0;
             SetPosition(TimeSpan.Zero);
             SetDuration(null);
             SetBuffering(0);
             Notify();
             Notify(nameof(CanPause));
+            Notify(nameof(CanPauseWhileOpening));
             Notify(nameof(CanSeek));
             if (disposed) return;
             if (value is null)
@@ -160,6 +162,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     public double BufferingProgress => buffering;
     public Bitmap? Frame => bitmap;
     public bool CanPause => item is not null && opened && state != VideoPlaybackState.Failed;
+    public bool CanPauseWhileOpening => opened && !pauseRequested;
     public bool CanSeek => item is not null && opened && state != VideoPlaybackState.Failed && HasSeekableRange();
     public string RenderingMode => renderingMode;
 
@@ -229,6 +232,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (restartingFromEnded || restartingForLoop)
             return;
 
+        pauseRequested = false;
         if (state == VideoPlaybackState.Ended)
         {
             stopped = false;
@@ -237,6 +241,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             SetPosition(TimeSpan.Zero);
             SetState(VideoPlaybackState.Paused);
             SeekTo(TimeSpan.Zero, resumePlayback: true);
+            Notify(nameof(CanPauseWhileOpening));
             return;
         }
 
@@ -244,6 +249,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         ended = false;
         StartPlayback(player!);
         SyncPlaybackState();
+        Notify(nameof(CanPauseWhileOpening));
         UpdateLoops();
     }
 
@@ -254,9 +260,11 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         pendingSeekCount = 0;
         restartingForLoop = false;
         restartingFromEnded = false;
+        pauseRequested = true;
         player!.Pause();
         stopped = false;
         SyncPlaybackState();
+        Notify(nameof(CanPauseWhileOpening));
         UpdateLoops();
     }
 
@@ -265,12 +273,14 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         VerifySource();
         if (duration is null) throw new NotSupportedException("The current source cannot be stopped and rewound.");
         player!.Pause();
+        pauseRequested = true;
         stopped = true;
         ended = false;
         restartingForLoop = false;
         restartingFromEnded = false;
         SetPosition(TimeSpan.Zero);
         SetState(VideoPlaybackState.Stopped);
+        Notify(nameof(CanPauseWhileOpening));
         UpdateLoops();
         SeekTo(TimeSpan.Zero);
     }
@@ -531,6 +541,7 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             opened = true;
             Notify(nameof(CanPause));
+            Notify(nameof(CanPauseWhileOpening));
             Notify(nameof(CanSeek));
             Opened?.Invoke(this, EventArgs.Empty);
             RequestFrameNotification();
@@ -558,10 +569,10 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
         if (!ended && !restartingForLoop && !restartingFromEnded)
         {
-            if (player.TimeControlStatus == AVPlayerTimeControlStatus.WaitingToPlayAtSpecifiedRate)
+            if (player.TimeControlStatus == AVPlayerTimeControlStatus.WaitingToPlayAtSpecifiedRate && !pauseRequested)
                 SetState(VideoPlaybackState.Opening);
             else if (!stopped)
-                SetState(player.Rate > 0 ? VideoPlaybackState.Playing : VideoPlaybackState.Paused);
+                SetState(!pauseRequested && player.Rate > 0 ? VideoPlaybackState.Playing : VideoPlaybackState.Paused);
         }
 
         UpdateLoops();
@@ -688,10 +699,10 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
             if (!ended && !restartingForLoop && !restartingFromEnded)
             {
-                if (player.TimeControlStatus == AVPlayerTimeControlStatus.WaitingToPlayAtSpecifiedRate)
+                if (player.TimeControlStatus == AVPlayerTimeControlStatus.WaitingToPlayAtSpecifiedRate && !pauseRequested)
                     SetState(VideoPlaybackState.Opening);
                 else if (!stopped)
-                    SetState(player.Rate > 0 ? VideoPlaybackState.Playing : VideoPlaybackState.Paused);
+                    SetState(!pauseRequested && player.Rate > 0 ? VideoPlaybackState.Playing : VideoPlaybackState.Paused);
             }
 
             // When running headless or in CPU fallback without VSync loop, pump frames here.
@@ -970,6 +981,8 @@ public sealed class AppleVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         DetachVideoOutput(item);
         item?.Dispose();
         item = null;
+        opened = false;
+        Notify(nameof(CanPauseWhileOpening));
     }
 
     private void ClearBitmap()
