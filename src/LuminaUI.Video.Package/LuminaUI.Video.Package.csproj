@@ -7,6 +7,7 @@
     <Description>Avalonia video controls with platform-specific playback backends.</Description>
     <IsPackable>true</IsPackable>
     <IncludeBuildOutput>false</IncludeBuildOutput>
+    <IncludeSymbols>false</IncludeSymbols>
     <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddPackagePlaceholder</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
   <ItemGroup>
