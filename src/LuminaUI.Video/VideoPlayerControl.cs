@@ -17,6 +17,7 @@ using LuminaUI.Localization;
 using System.ComponentModel;
 using System.Globalization;
 using System.Resources;
+using System.Windows.Input;
 
 namespace LuminaUI.Video;
 
@@ -99,8 +100,24 @@ public class VideoPlayerControl : TemplatedControl
     public static readonly StyledProperty<TimeSpan> ControlsHideDelayProperty =
         AvaloniaProperty.Register<VideoPlayerControl, TimeSpan>(nameof(ControlsHideDelay), TimeSpan.FromSeconds(3));
 
+    public static readonly StyledProperty<bool> EnableKeyboardShortcutsProperty =
+        AvaloniaProperty.Register<VideoPlayerControl, bool>(nameof(EnableKeyboardShortcuts), true);
+
+    public static readonly StyledProperty<VideoPlayerShortcuts?> ShortcutsProperty =
+        AvaloniaProperty.Register<VideoPlayerControl, VideoPlayerShortcuts?>(nameof(Shortcuts));
+
+    public static readonly StyledProperty<TimeSpan> SeekStepProperty =
+        AvaloniaProperty.Register<VideoPlayerControl, TimeSpan>(nameof(SeekStep), TimeSpan.FromSeconds(5));
+
+    public static readonly StyledProperty<TimeSpan> LargeSeekStepProperty =
+        AvaloniaProperty.Register<VideoPlayerControl, TimeSpan>(nameof(LargeSeekStep), TimeSpan.FromSeconds(10));
+
+    public static readonly StyledProperty<double> VolumeStepProperty =
+        AvaloniaProperty.Register<VideoPlayerControl, double>(nameof(VolumeStep), 0.05);
+
     private readonly DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly DispatcherTimer singleClickTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    private readonly VideoPlayerActionCommand actionCommand;
     private Panel? surface;
     private VideoView? videoView;
     private Button? centerPlayButton;
@@ -145,6 +162,7 @@ public class VideoPlayerControl : TemplatedControl
 
     public VideoPlayerControl()
     {
+        actionCommand = new VideoPlayerActionCommand(this);
         hideTimer.Tick += OnHideTimerTick;
         singleClickTimer.Tick += OnSingleClickTimerTick;
     }
@@ -164,6 +182,27 @@ public class VideoPlayerControl : TemplatedControl
 
     public TimeSpan ControlsHideDelay { get => GetValue(ControlsHideDelayProperty); set => SetValue(ControlsHideDelayProperty, value); }
 
+    /// <summary>Master switch for keyboard shortcuts handled by this control. Set to <see langword="false"/> to disable all built-in and custom shortcuts at once.</summary>
+    public bool EnableKeyboardShortcuts { get => GetValue(EnableKeyboardShortcutsProperty); set => SetValue(EnableKeyboardShortcutsProperty, value); }
+
+    /// <summary>Custom keyboard shortcut map. When <see langword="null"/>, built-in default shortcuts are used.</summary>
+    public VideoPlayerShortcuts? Shortcuts { get => GetValue(ShortcutsProperty); set => SetValue(ShortcutsProperty, value); }
+
+    /// <summary>Seek delta used by <see cref="VideoPlayerAction.SeekBackward"/> and <see cref="VideoPlayerAction.SeekForward"/>.</summary>
+    public TimeSpan SeekStep { get => GetValue(SeekStepProperty); set => SetValue(SeekStepProperty, value); }
+
+    /// <summary>Seek delta used by <see cref="VideoPlayerAction.SeekBackwardLarge"/> and <see cref="VideoPlayerAction.SeekForwardLarge"/>.</summary>
+    public TimeSpan LargeSeekStep { get => GetValue(LargeSeekStepProperty); set => SetValue(LargeSeekStepProperty, value); }
+
+    /// <summary>Volume delta (0..1) used by <see cref="VideoPlayerAction.VolumeUp"/> and <see cref="VideoPlayerAction.VolumeDown"/>.</summary>
+    public double VolumeStep { get => GetValue(VolumeStepProperty); set => SetValue(VolumeStepProperty, value); }
+
+    /// <summary>
+    /// Command that executes a <see cref="VideoPlayerAction"/> passed as its parameter, allowing external
+    /// <see cref="LuminaShortcut"/> or window-level <see cref="KeyBinding"/> bindings to control the player.
+    /// </summary>
+    public ICommand ActionCommand => actionCommand;
+
     /// <summary>Requests a fullscreen toggle; the host controls the window and updates <see cref="IsFullScreen"/>.</summary>
     public event EventHandler? FullScreenRequested
     {
@@ -171,11 +210,13 @@ public class VideoPlayerControl : TemplatedControl
         {
             fullScreenRequested += value;
             if (fullScreenButton is not null) fullScreenButton.IsEnabled = fullScreenRequested is not null;
+            actionCommand.RaiseCanExecuteChanged();
         }
         remove
         {
             fullScreenRequested -= value;
             if (fullScreenButton is not null) fullScreenButton.IsEnabled = fullScreenRequested is not null;
+            actionCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -302,6 +343,11 @@ public class VideoPlayerControl : TemplatedControl
         {
             PseudoClasses.Set(":fullscreen", IsFullScreen);
             UpdateFullScreenIcon();
+            actionCommand.RaiseCanExecuteChanged();
+        }
+        else if (change.Property == SeekStepProperty)
+        {
+            RefreshControls();
         }
         else if (change.Property == StretchProperty)
         {
@@ -360,39 +406,131 @@ public class VideoPlayerControl : TemplatedControl
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        if (e.Handled || Player is not { } player) return;
-        switch (e.Key)
+        if (e.Handled || !EnableKeyboardShortcuts) return;
+        if (IsTextInputSource(e.Source) && (e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) == 0)
+            return;
+
+        var map = Shortcuts ?? VideoPlayerShortcuts.DefaultInstance;
+        if (map.TryMatch(e, CanExecuteAction, out var action) && ExecuteAction(action))
+            e.Handled = true;
+    }
+
+    public bool CanExecuteAction(VideoPlayerAction action)
+    {
+        var player = Player;
+        return action switch
         {
-            case Key.Space when CanTogglePlayPause(player):
+            VideoPlayerAction.PlayPause => CanTogglePlayPause(player),
+            VideoPlayerAction.Stop => IsPlayerReady(player) && player is { CanSeek: true, CanPause: true, Duration.TotalSeconds: > 0 },
+            VideoPlayerAction.SeekBackward or VideoPlayerAction.SeekForward or VideoPlayerAction.SeekBackwardLarge or VideoPlayerAction.SeekForwardLarge =>
+                IsPlayerReady(player) && player is { CanSeek: true, Duration.TotalSeconds: > 0 },
+            VideoPlayerAction.VolumeUp or VideoPlayerAction.VolumeDown or VideoPlayerAction.ToggleMute or VideoPlayerAction.ToggleLoop
+                or VideoPlayerAction.DecreaseSpeed or VideoPlayerAction.IncreaseSpeed or VideoPlayerAction.ResetSpeed =>
+                player is not null,
+            VideoPlayerAction.ToggleFullScreen => fullScreenRequested is not null,
+            VideoPlayerAction.ExitFullScreen => IsFullScreen && fullScreenRequested is not null,
+            _ => false,
+        };
+    }
+
+    public bool ExecuteAction(VideoPlayerAction action)
+    {
+        if (!CanExecuteAction(action)) return false;
+
+        switch (action)
+        {
+            case VideoPlayerAction.PlayPause:
                 TogglePlayPause();
-                e.Handled = true;
-                break;
-            case Key.M:
+                return true;
+            case VideoPlayerAction.Stop:
+                Execute(p => p.Stop());
+                return true;
+            case VideoPlayerAction.SeekBackward:
+                SeekBy(-GetEffectiveSeekStep(SeekStep, TimeSpan.FromSeconds(5)));
+                return true;
+            case VideoPlayerAction.SeekForward:
+                SeekBy(GetEffectiveSeekStep(SeekStep, TimeSpan.FromSeconds(5)));
+                return true;
+            case VideoPlayerAction.SeekBackwardLarge:
+                SeekBy(-GetEffectiveSeekStep(LargeSeekStep, TimeSpan.FromSeconds(10)));
+                return true;
+            case VideoPlayerAction.SeekForwardLarge:
+                SeekBy(GetEffectiveSeekStep(LargeSeekStep, TimeSpan.FromSeconds(10)));
+                return true;
+            case VideoPlayerAction.VolumeUp:
+            {
+                var step = GetEffectiveVolumeStep();
+                Execute(p => p.Volume = Math.Clamp(p.Volume + step, 0, 1), clearError: false);
+                return true;
+            }
+            case VideoPlayerAction.VolumeDown:
+            {
+                var step = GetEffectiveVolumeStep();
+                Execute(p => p.Volume = Math.Clamp(p.Volume - step, 0, 1), clearError: false);
+                return true;
+            }
+            case VideoPlayerAction.ToggleMute:
                 Execute(p => p.IsMuted = !p.IsMuted, clearError: false);
-                e.Handled = true;
-                break;
-            case Key.F when fullScreenRequested is not null:
+                return true;
+            case VideoPlayerAction.ToggleFullScreen:
+            case VideoPlayerAction.ExitFullScreen:
                 singleClickTimer.Stop();
-                fullScreenRequested.Invoke(this, EventArgs.Empty);
-                e.Handled = true;
-                break;
-            case Key.Left when IsPlayerReady(player) && player is { CanSeek: true, Duration.TotalSeconds: > 0 }:
-                SeekBy(TimeSpan.FromSeconds(-5));
-                e.Handled = true;
-                break;
-            case Key.Right when IsPlayerReady(player) && player is { CanSeek: true, Duration.TotalSeconds: > 0 }:
-                SeekBy(TimeSpan.FromSeconds(5));
-                e.Handled = true;
-                break;
-            case Key.Up:
-                Execute(p => p.Volume = Math.Clamp(p.Volume + 0.05, 0, 1), clearError: false);
-                e.Handled = true;
-                break;
-            case Key.Down:
-                Execute(p => p.Volume = Math.Clamp(p.Volume - 0.05, 0, 1), clearError: false);
-                e.Handled = true;
-                break;
+                fullScreenRequested?.Invoke(this, EventArgs.Empty);
+                return true;
+            case VideoPlayerAction.ToggleLoop:
+                Execute(p => p.IsLooping = !p.IsLooping, clearError: false);
+                return true;
+            case VideoPlayerAction.DecreaseSpeed:
+                Execute(p => p.PlaybackRate = StepSpeed(p.PlaybackRate, -1), clearError: false);
+                return true;
+            case VideoPlayerAction.IncreaseSpeed:
+                Execute(p => p.PlaybackRate = StepSpeed(p.PlaybackRate, 1), clearError: false);
+                return true;
+            case VideoPlayerAction.ResetSpeed:
+                Execute(p => p.PlaybackRate = 1.0, clearError: false);
+                return true;
+            default:
+                return false;
         }
+    }
+
+    private bool IsTextInputSource(object? source)
+    {
+        for (var current = source as Visual; current is not null && !ReferenceEquals(current, this); current = current.GetVisualParent())
+        {
+            if (current is TextBox)
+                return true;
+        }
+        return false;
+    }
+
+    private static TimeSpan GetEffectiveSeekStep(TimeSpan configured, TimeSpan fallback) =>
+        configured > TimeSpan.Zero ? configured : fallback;
+
+    private double GetEffectiveVolumeStep()
+    {
+        var step = VolumeStep;
+        return double.IsFinite(step) && step > 0 ? Math.Clamp(step, 0.001, 1.0) : 0.05;
+    }
+
+    private static double StepSpeed(double currentRate, int direction)
+    {
+        if (direction > 0)
+        {
+            for (int i = 0; i < PlaybackSpeedOptions.Length; i++)
+            {
+                if (PlaybackSpeedOptions[i] > currentRate + 0.001)
+                    return PlaybackSpeedOptions[i];
+            }
+            return PlaybackSpeedOptions[^1];
+        }
+
+        for (int i = PlaybackSpeedOptions.Length - 1; i >= 0; i--)
+        {
+            if (PlaybackSpeedOptions[i] < currentRate - 0.001)
+                return PlaybackSpeedOptions[i];
+        }
+        return PlaybackSpeedOptions[0];
     }
 
     private void EnsureDefaultThemeResources()
@@ -1043,8 +1181,9 @@ public class VideoPlayerControl : TemplatedControl
         {
             if (seekSlider is not null)
             {
+                var seekStepSeconds = GetEffectiveSeekStep(SeekStep, TimeSpan.FromSeconds(5)).TotalSeconds;
                 seekSlider.Step = player?.Duration is { TotalSeconds: > 0 } stepDuration
-                    ? Math.Clamp(5.0 / stepDuration.TotalSeconds, 0.0005, 0.1)
+                    ? Math.Clamp(seekStepSeconds / stepDuration.TotalSeconds, 0.0005, 0.1)
                     : 0.01;
                 seekSlider.BufferedValue = Math.Clamp(player?.BufferingProgress ?? 0, 0, 1);
             }
@@ -1054,6 +1193,7 @@ public class VideoPlayerControl : TemplatedControl
         finally { updating = false; }
 
         RefreshPosition();
+        actionCommand.RaiseCanExecuteChanged();
     }
 
     private void RefreshPosition()
@@ -1160,5 +1300,36 @@ public class VideoPlayerControl : TemplatedControl
         hideTimer.Stop();
         if (this.IsAttachedToVisualTree() && AutoHideControls && Player?.State == VideoPlaybackState.Playing && !seeking && !changingVolume && !keyboardNavigation && !speedFlyoutOpen)
             hideTimer.Start();
+    }
+
+    private sealed class VideoPlayerActionCommand(VideoPlayerControl owner) : ICommand
+    {
+        public event EventHandler? CanExecuteChanged;
+
+        public bool CanExecute(object? parameter) =>
+            TryGetAction(parameter, out var action) && owner.CanExecuteAction(action);
+
+        public void Execute(object? parameter)
+        {
+            if (TryGetAction(parameter, out var action))
+                owner.ExecuteAction(action);
+        }
+
+        public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+
+        private static bool TryGetAction(object? parameter, out VideoPlayerAction action)
+        {
+            if (parameter is VideoPlayerAction typed)
+            {
+                action = typed;
+                return true;
+            }
+
+            if (parameter is string text && Enum.TryParse(text, ignoreCase: true, out action))
+                return true;
+
+            action = default;
+            return false;
+        }
     }
 }

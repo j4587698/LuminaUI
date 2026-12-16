@@ -14,6 +14,28 @@
                 <Button Name="OpenVideo" Grid.Column="1" Content="{l10n:Loc Sandbox.Video.Open}" Click="OnOpenClick" />
                 <Button Grid.Column="2" Content="{l10n:Loc Sandbox.Video.Browse}" Click="OnBrowseClick" />
             </Grid>
+            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <CheckBox Name="ShortcutsEnabledCheckBox"
+                          Content="{l10n:Loc Sandbox.Video.EnableShortcuts}"
+                          IsChecked="True"
+                          Margin="0,0,12,0"
+                          VerticalAlignment="Center"
+                          IsCheckedChanged="OnShortcutsEnabledChanged" />
+                <ComboBox Name="ShortcutPresetBox"
+                          SelectedIndex="0"
+                          MinWidth="190"
+                          Margin="0,0,12,0"
+                          VerticalAlignment="Center"
+                          SelectionChanged="OnShortcutPresetChanged">
+                    <ComboBoxItem Content="{l10n:Loc Sandbox.Video.ShortcutsDefault}" />
+                    <ComboBoxItem Content="{l10n:Loc Sandbox.Video.ShortcutsCustom}" />
+                </ComboBox>
+                <TextBlock Name="ShortcutHint"
+                           VerticalAlignment="Center"
+                           TextWrapping="Wrap"
+                           Opacity="0.7"
+                           FontSize="12" />
+            </WrapPanel>
             <TextBlock Name="RendererStatus" TextWrapping="Wrap" Opacity="0.7" />
             <TextBlock Name="ErrorStatus" IsVisible="False" TextWrapping="Wrap" Foreground="#E75C62" />
         </StackPanel>

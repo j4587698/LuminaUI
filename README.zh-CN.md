@@ -143,8 +143,21 @@ LuminaLocalization.RegisterResourceManager(resourceManager, CultureInfo.GetCultu
 
 ```xml
 <luminaVideo:VideoPlayerControl x:Name="PlayerControl"
-                                Stretch="Uniform" />
+                                Stretch="Uniform"
+                                EnableKeyboardShortcuts="True"
+                                SeekStep="0:0:5"
+                                LargeSeekStep="0:0:10"
+                                VolumeStep="0.05">
+  <luminaVideo:VideoPlayerControl.Shortcuts>
+    <luminaVideo:VideoPlayerShortcuts PlayPause="Space"
+                                      ToggleMute="Ctrl+M"
+                                      ToggleFullScreen="F11"
+                                      Stop="{x:Null}" />
+  </luminaVideo:VideoPlayerControl.Shortcuts>
+</luminaVideo:VideoPlayerControl>
 ```
+
+默认内置常用快捷键（`Space` 播放/暂停、`S` 停止、`Left`/`Right` ±5 秒、`Shift+Left`/`Shift+Right` ±10 秒、`Up`/`Down` 音量 ±5%、`M` 静音、`F`/`Esc` 全屏、`L` 循环、`[`/`]`/`Backspace` 倍速）。设置 `EnableKeyboardShortcuts="False"` 可一键关闭全部快捷键；也可通过 `VideoPlayerShortcuts` 自定义任意 `KeyGesture`、置空单个动作、通过 `AdditionalBindings` 绑定多键，或使用 `ActionCommand` 配合 `LuminaShortcut` / 窗口级快捷键绑定。
 
 ```csharp
 // 在各平台宿主中构造对应后端，并以 IVideoPlayer 传入共享 UI
