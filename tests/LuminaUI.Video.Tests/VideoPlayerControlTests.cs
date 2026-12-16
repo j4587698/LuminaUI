@@ -815,6 +815,227 @@ public class VideoPlayerControlTests
         }
     }
 
+    [AvaloniaFact]
+    public void DefaultKeyboardShortcutsCoverCommonActionsAndIgnoreUnmatchedModifiers()
+    {
+        var player = new FakePlayer
+        {
+            State = VideoPlaybackState.Playing,
+            Duration = TimeSpan.FromMinutes(2),
+            Position = TimeSpan.FromSeconds(30),
+            Volume = 0.5,
+            PlaybackRate = 1.0,
+        };
+        var control = new VideoPlayerControl { Player = player };
+        int fullScreenRequests = 0;
+        control.FullScreenRequested += (_, _) =>
+        {
+            fullScreenRequests++;
+            control.IsFullScreen = !control.IsFullScreen;
+        };
+        var window = new Window { Width = 800, Height = 450, Content = control };
+        window.Show();
+        try
+        {
+            // Unmatched modifiers must not trigger plain-key shortcuts.
+            var ctrlF = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.F, KeyModifiers = KeyModifiers.Control };
+            control.RaiseEvent(ctrlF);
+            Assert.False(ctrlF.Handled);
+            Assert.Equal(0, fullScreenRequests);
+
+            var ctrlM = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.M, KeyModifiers = KeyModifiers.Control };
+            control.RaiseEvent(ctrlM);
+            Assert.False(ctrlM.Handled);
+            Assert.False(player.IsMuted);
+
+            // Escape must not be swallowed when not in fullscreen.
+            var escNotFull = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape };
+            control.RaiseEvent(escNotFull);
+            Assert.False(escNotFull.Handled);
+            Assert.Equal(0, fullScreenRequests);
+
+            // F enters fullscreen; Escape exits fullscreen.
+            var enterFs = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.F };
+            control.RaiseEvent(enterFs);
+            Assert.True(enterFs.Handled);
+            Assert.True(control.IsFullScreen);
+
+            var exitFs = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Escape };
+            control.RaiseEvent(exitFs);
+            Assert.True(exitFs.Handled);
+            Assert.False(control.IsFullScreen);
+            Assert.Equal(2, fullScreenRequests);
+
+            // Seek small (+/-5s) and large (Shift +/-10s).
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Right });
+            Assert.Equal(TimeSpan.FromSeconds(35), player.Position);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Left });
+            Assert.Equal(TimeSpan.FromSeconds(30), player.Position);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Right, KeyModifiers = KeyModifiers.Shift });
+            Assert.Equal(TimeSpan.FromSeconds(40), player.Position);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Left, KeyModifiers = KeyModifiers.Shift });
+            Assert.Equal(TimeSpan.FromSeconds(30), player.Position);
+
+            // Volume, mute, loop.
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Up });
+            Assert.Equal(0.55, player.Volume, 3);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Down });
+            Assert.Equal(0.50, player.Volume, 3);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.M });
+            Assert.True(player.IsMuted);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.L });
+            Assert.True(player.IsLooping);
+
+            // Speed decrease ([), increase (]), reset (Backspace).
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.OemCloseBrackets });
+            Assert.Equal(1.25, player.PlaybackRate, 3);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.OemCloseBrackets });
+            Assert.Equal(1.5, player.PlaybackRate, 3);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.OemOpenBrackets });
+            Assert.Equal(1.25, player.PlaybackRate, 3);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Back });
+            Assert.Equal(1.0, player.PlaybackRate, 3);
+
+            // Play/Pause (Space) and Stop (S).
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space });
+            Assert.Equal(VideoPlaybackState.Paused, player.State);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.S });
+            Assert.Equal(VideoPlaybackState.Stopped, player.State);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void CustomShortcutsStepsAdditionalBindingsAndMasterToggleWork()
+    {
+        var player = new FakePlayer
+        {
+            State = VideoPlaybackState.Playing,
+            Duration = TimeSpan.FromMinutes(3),
+            Position = TimeSpan.FromSeconds(60),
+            Volume = 0.4,
+        };
+        var custom = new VideoPlayerShortcuts
+        {
+            PlayPause = new KeyGesture(Key.K),
+            Stop = null, // disabled individually
+            ToggleMute = new KeyGesture(Key.M, KeyModifiers.Control),
+            ToggleFullScreen = new KeyGesture(Key.F11),
+        };
+        custom.AdditionalBindings.Add(new VideoPlayerShortcutBinding(new KeyGesture(Key.P), VideoPlayerAction.PlayPause));
+
+        var control = new VideoPlayerControl
+        {
+            Player = player,
+            Shortcuts = custom,
+            SeekStep = TimeSpan.FromSeconds(15),
+            LargeSeekStep = TimeSpan.FromSeconds(30),
+            VolumeStep = 0.2,
+        };
+        int fullScreenCount = 0;
+        control.FullScreenRequested += (_, _) => fullScreenCount++;
+        var window = new Window { Width = 800, Height = 450, Content = control };
+        window.Show();
+        try
+        {
+            // Remapped PlayPause works with K and additional binding P; old Space does not.
+            var oldSpace = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space };
+            control.RaiseEvent(oldSpace);
+            Assert.False(oldSpace.Handled);
+            Assert.Equal(VideoPlaybackState.Playing, player.State);
+
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.K });
+            Assert.Equal(VideoPlaybackState.Paused, player.State);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.P });
+            Assert.Equal(VideoPlaybackState.Playing, player.State);
+
+            // Disabled Stop (S) is ignored.
+            var stopEvt = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.S };
+            control.RaiseEvent(stopEvt);
+            Assert.False(stopEvt.Handled);
+            Assert.Equal(VideoPlaybackState.Playing, player.State);
+
+            // Custom Ctrl+M, F11, and custom steps.
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.M, KeyModifiers = KeyModifiers.Control });
+            Assert.True(player.IsMuted);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.F11 });
+            Assert.Equal(1, fullScreenCount);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Right });
+            Assert.Equal(TimeSpan.FromSeconds(75), player.Position);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Right, KeyModifiers = KeyModifiers.Shift });
+            Assert.Equal(TimeSpan.FromSeconds(105), player.Position);
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Up });
+            Assert.Equal(0.6, player.Volume, 3);
+
+            // One-click master switch disables all shortcuts without losing custom map.
+            control.EnableKeyboardShortcuts = false;
+            var disabledK = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.K };
+            control.RaiseEvent(disabledK);
+            Assert.False(disabledK.Handled);
+            Assert.Equal(VideoPlaybackState.Playing, player.State);
+
+            // ActionCommand still works explicitly even when keyboard shortcuts are disabled.
+            Assert.True(control.ActionCommand.CanExecute(VideoPlayerAction.PlayPause));
+            control.ActionCommand.Execute(VideoPlayerAction.PlayPause);
+            Assert.Equal(VideoPlaybackState.Paused, player.State);
+            control.ActionCommand.Execute("ToggleLoop");
+            Assert.True(player.IsLooping);
+
+            // Re-enabling restores custom shortcuts.
+            control.EnableKeyboardShortcuts = true;
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.K });
+            Assert.Equal(VideoPlaybackState.Playing, player.State);
+
+            // Empty shortcut map disables all shortcuts too.
+            control.Shortcuts = VideoPlayerShortcuts.CreateEmpty();
+            var emptySpace = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space };
+            control.RaiseEvent(emptySpace);
+            Assert.False(emptySpace.Handled);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void PlainShortcutsDoNotStealKeysFromChildTextBox()
+    {
+        var player = new FakePlayer { State = VideoPlaybackState.Playing, Duration = TimeSpan.FromMinutes(1) };
+        var control = new VideoPlayerControl
+        {
+            Player = player,
+            Shortcuts = new VideoPlayerShortcuts { ToggleMute = new KeyGesture(Key.M, KeyModifiers.Control) },
+        };
+        var window = new Window { Width = 800, Height = 450, Content = control };
+        window.Show();
+        try
+        {
+            var textBox = new TextBox();
+            var surface = Find<Panel>(control, "PART_Surface");
+            surface.Children.Add(textBox);
+
+            // Plain key bubbling from TextBox must not be intercepted by VideoPlayerControl.
+            var plainKey = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space };
+            textBox.RaiseEvent(plainKey);
+            Assert.False(plainKey.Handled);
+            Assert.Equal(VideoPlaybackState.Playing, player.State);
+
+            // Modifier shortcut (Ctrl+M) is still allowed.
+            var modKey = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.M, KeyModifiers = KeyModifiers.Control };
+            textBox.RaiseEvent(modKey);
+            Assert.True(modKey.Handled);
+            Assert.True(player.IsMuted);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
     private static T Find<T>(Control parent, string name) where T : Control =>
         parent.GetVisualDescendants().OfType<T>().FirstOrDefault(x => x.Name == name)
         ?? parent.GetLogicalDescendants().OfType<T>().Single(x => x.Name == name);

@@ -143,8 +143,21 @@ Install the `LuminaUI.Video` meta-package (`.NET 11`) in both your shared UI pro
 
 ```xml
 <luminaVideo:VideoPlayerControl x:Name="PlayerControl"
-                                Stretch="Uniform" />
+                                Stretch="Uniform"
+                                EnableKeyboardShortcuts="True"
+                                SeekStep="0:0:5"
+                                LargeSeekStep="0:0:10"
+                                VolumeStep="0.05">
+  <luminaVideo:VideoPlayerControl.Shortcuts>
+    <luminaVideo:VideoPlayerShortcuts PlayPause="Space"
+                                      ToggleMute="Ctrl+M"
+                                      ToggleFullScreen="F11"
+                                      Stop="{x:Null}" />
+  </luminaVideo:VideoPlayerControl.Shortcuts>
+</luminaVideo:VideoPlayerControl>
 ```
+
+Keyboard shortcuts are enabled by default (`Space` play/pause, `S` stop, `Left`/`Right` ±5s, `Shift+Left`/`Shift+Right` ±10s, `Up`/`Down` volume ±5%, `M` mute, `F`/`Esc` fullscreen, `L` loop, `[`/`]`/`Backspace` speed). Set `EnableKeyboardShortcuts="False"` to disable all shortcuts at once, set individual properties on `VideoPlayerShortcuts` to `null` or customize them with `KeyGesture` / `AdditionalBindings`, or bind external shortcuts to `ActionCommand` (`VideoPlayerAction`).
 
 ```csharp
 // Construct the platform backend in the host and pass it as IVideoPlayer

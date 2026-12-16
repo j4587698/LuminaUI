@@ -707,4 +707,10 @@
   <data name="Sandbox.Video.Unsupported" xml:space="preserve"><value>Video playback is currently available on Windows 10 version 2004 or later, Android, and Linux with VLC installed.</value></data>
   <data name="Sandbox.Video.LocalPathRequired" xml:space="preserve"><value>The selected file does not have a local path.</value></data>
   <data name="Sandbox.Video.AddressRequired" xml:space="preserve"><value>Enter a video URL or file path.</value></data>
+  <data name="Sandbox.Video.EnableShortcuts" xml:space="preserve"><value>Keyboard shortcuts</value></data>
+  <data name="Sandbox.Video.ShortcutsDefault" xml:space="preserve"><value>Default shortcuts</value></data>
+  <data name="Sandbox.Video.ShortcutsCustom" xml:space="preserve"><value>Custom (J/K/L, Ctrl+M, F11)</value></data>
+  <data name="Sandbox.Video.ShortcutsDefaultHint" xml:space="preserve"><value>Space Play/Pause · S Stop · ←/→ ±5s · Shift+←/→ ±10s · ↑/↓ Volume · M Mute · F/Esc Fullscreen · L Loop · [/]/Backspace Speed</value></data>
+  <data name="Sandbox.Video.ShortcutsCustomHint" xml:space="preserve"><value>K/Space Play/Pause · S Stop · J/L ±10s · ←/→ ±5s · ↑/↓ Volume · Ctrl+M Mute · F11/Esc Fullscreen · R Loop · [/]/Backspace Speed</value></data>
+  <data name="Sandbox.Video.ShortcutsDisabledHint" xml:space="preserve"><value>Keyboard shortcuts disabled</value></data>
 </root>

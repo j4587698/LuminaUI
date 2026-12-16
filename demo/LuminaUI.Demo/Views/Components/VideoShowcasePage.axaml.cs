@@ -25,11 +25,14 @@ public partial class VideoShowcasePage : LuminaPage
     {
         InitializeComponent();
         PlayerControl.Error += (_, e) => ShowError(e.Message);
+        ApplyShortcutSettings();
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        UpdateShortcutHint();
         _window = TopLevel.GetTopLevel(this) as Window;
         _backRegistration = LuminaBackDispatcher.FindFor(this)?.Register(this, HandleBack);
         var factory = DemoPlatformServices.CreateVideoPlayer;
@@ -81,6 +84,7 @@ public partial class VideoShowcasePage : LuminaPage
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        LuminaLocalization.LanguageChanged -= OnLanguageChanged;
         ExitFullScreen(restoreWindow: true);
         _backRegistration?.Dispose();
         _backRegistration = null;
@@ -189,8 +193,63 @@ public partial class VideoShowcasePage : LuminaPage
         catch (Exception ex) { ShowError(ex.Message); }
     }
 
+    private void OnShortcutsEnabledChanged(object? sender, RoutedEventArgs e) => ApplyShortcutSettings();
+
+    private void OnShortcutPresetChanged(object? sender, SelectionChangedEventArgs e) => ApplyShortcutSettings();
+
+    private void OnLanguageChanged(object? sender, EventArgs e) => UpdateShortcutHint();
+
+    private void ApplyShortcutSettings()
+    {
+        if (PlayerControl is null || ShortcutsEnabledCheckBox is null || ShortcutPresetBox is null)
+            return;
+
+        var enabled = ShortcutsEnabledCheckBox.IsChecked == true;
+        PlayerControl.EnableKeyboardShortcuts = enabled;
+        ShortcutPresetBox.IsEnabled = enabled;
+
+        if (ShortcutPresetBox.SelectedIndex == 1)
+        {
+            var custom = new VideoPlayerShortcuts
+            {
+                PlayPause = new KeyGesture(Key.K),
+                SeekBackwardLarge = new KeyGesture(Key.J),
+                SeekForwardLarge = new KeyGesture(Key.L),
+                ToggleMute = new KeyGesture(Key.M, KeyModifiers.Control),
+                ToggleFullScreen = new KeyGesture(Key.F11),
+                ToggleLoop = new KeyGesture(Key.R),
+            };
+            custom.AdditionalBindings.Add(new VideoPlayerShortcutBinding(new KeyGesture(Key.Space), VideoPlayerAction.PlayPause));
+            PlayerControl.Shortcuts = custom;
+        }
+        else
+        {
+            PlayerControl.Shortcuts = null;
+        }
+
+        UpdateShortcutHint();
+    }
+
+    private void UpdateShortcutHint()
+    {
+        if (ShortcutHint is null || ShortcutsEnabledCheckBox is null || ShortcutPresetBox is null)
+            return;
+
+        if (ShortcutsEnabledCheckBox.IsChecked != true)
+        {
+            ShortcutHint.Text = LuminaLocalization.Get("Sandbox.Video.ShortcutsDisabledHint");
+            return;
+        }
+
+        ShortcutHint.Text = LuminaLocalization.Get(
+            ShortcutPresetBox.SelectedIndex == 1
+                ? "Sandbox.Video.ShortcutsCustomHint"
+                : "Sandbox.Video.ShortcutsDefaultHint");
+    }
+
     private void OnWindowKeyDown(object? sender, KeyEventArgs e)
     {
+        if (!PlayerControl.EnableKeyboardShortcuts || e.KeyModifiers != KeyModifiers.None) return;
         if (e.Key == Key.F11 || (e.Key == Key.Escape && _fullScreen))
         {
             ToggleFullScreen();

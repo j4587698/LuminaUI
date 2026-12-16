@@ -707,4 +707,10 @@
   <data name="Sandbox.Video.Unsupported" xml:space="preserve"><value>目前支持 Windows 10 2004 及更高版本、Android，以及安装了 VLC 的 Linux。</value></data>
   <data name="Sandbox.Video.LocalPathRequired" xml:space="preserve"><value>所选文件没有本地路径。</value></data>
   <data name="Sandbox.Video.AddressRequired" xml:space="preserve"><value>请输入视频地址或文件路径。</value></data>
+  <data name="Sandbox.Video.EnableShortcuts" xml:space="preserve"><value>启用快捷键</value></data>
+  <data name="Sandbox.Video.ShortcutsDefault" xml:space="preserve"><value>默认快捷键</value></data>
+  <data name="Sandbox.Video.ShortcutsCustom" xml:space="preserve"><value>自定义（J/K/L、Ctrl+M、F11）</value></data>
+  <data name="Sandbox.Video.ShortcutsDefaultHint" xml:space="preserve"><value>Space 播放/暂停 · S 停止 · ←/→ ±5秒 · Shift+←/→ ±10秒 · ↑/↓ 音量 · M 静音 · F/Esc 全屏 · L 循环 · [/]/Backspace 倍速</value></data>
+  <data name="Sandbox.Video.ShortcutsCustomHint" xml:space="preserve"><value>K/Space 播放/暂停 · S 停止 · J/L ±10秒 · ←/→ ±5秒 · ↑/↓ 音量 · Ctrl+M 静音 · F11/Esc 全屏 · R 循环 · [/]/Backspace 倍速</value></data>
+  <data name="Sandbox.Video.ShortcutsDisabledHint" xml:space="preserve"><value>已关闭快捷键</value></data>
 </root>
