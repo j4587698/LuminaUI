@@ -14,9 +14,9 @@ public sealed class LuminaImageCache : ILuminaImageCache
 {
     private const long Megabyte = 1024L * 1024L;
 
-    private sealed record MemoryEntry(string Key, byte[] Bytes, DateTimeOffset ExpiresAt);
+    internal sealed record Entry(string Key, byte[] Bytes, DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt);
 
-    private sealed record DiskEntry(string Path, long Length, DateTime LastWriteTimeUtc);
+    private sealed record DiskEntry(string Path, long Length, DateTime LastAccessTimeUtc);
 
     private static readonly LuminaAsyncLockStripes DiskLocks = new(64);
 
@@ -24,9 +24,9 @@ public sealed class LuminaImageCache : ILuminaImageCache
 
     private readonly object _diskDirectoriesGate = new();
 
-    private readonly Dictionary<string, LinkedListNode<MemoryEntry>> _memoryMap = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LinkedListNode<Entry>> _memoryMap = new(StringComparer.Ordinal);
 
-    private readonly LinkedList<MemoryEntry> _memoryLru = new();
+    private readonly LinkedList<Entry> _memoryLru = new();
 
     private long _memorySizeBytes;
 
@@ -125,12 +125,15 @@ public sealed class LuminaImageCache : ILuminaImageCache
     public string DefaultDiskCacheDirectory => _defaultDiskCacheDirectory;
 
     public async Task<byte[]?> GetAsync(string key, LuminaImageLoadOptions options, CancellationToken cancellationToken)
+        => (await GetEntryAsync(key, options, cancellationToken).ConfigureAwait(false))?.Bytes;
+
+    internal async Task<Entry?> GetEntryAsync(string key, LuminaImageLoadOptions options, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (options.CacheMode is LuminaImageCacheMode.Memory or LuminaImageCacheMode.MemoryAndDisk
-            && TryGetMemoryEntry(key, out byte[]? memoryBytes))
+            && TryGetMemoryEntry(key, options.CacheDuration, out Entry? memoryEntry))
         {
-            return memoryBytes;
+            return memoryEntry;
         }
         if (IsDiskCacheEnabled
             && DiskCapacityBytes > 0
@@ -141,16 +144,16 @@ public sealed class LuminaImageCache : ILuminaImageCache
             await diskLock.WaitAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
             try
             {
-                byte[]? cachedBytes = await TryReadFreshCacheAsync(cacheFile, options.CacheDuration, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-                if (cachedBytes != null)
+                Entry? entry = await TryReadFreshCacheAsync(key, cacheFile, options.CacheDuration, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+                if (entry != null)
                 {
                     if (options.CacheMode == LuminaImageCacheMode.MemoryAndDisk)
                     {
-                        SetMemoryEntry(key, cachedBytes, options.CacheDuration);
+                        SetMemoryEntry(key, entry.Bytes, options.CacheDuration, entry.CreatedAt);
                     }
                     TouchCacheFile(cacheFile);
                     ScheduleDiskMaintenance(force: Interlocked.Read(ref _estimatedDiskSizeBytes) < 0);
-                    return cachedBytes;
+                    return entry;
                 }
             }
             finally
@@ -164,6 +167,10 @@ public sealed class LuminaImageCache : ILuminaImageCache
     public async Task SetAsync(string key, byte[] bytes, LuminaImageLoadOptions options, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (options.CacheDuration <= TimeSpan.Zero)
+        {
+            return;
+        }
         if (options.CacheMode is LuminaImageCacheMode.Memory or LuminaImageCacheMode.MemoryAndDisk)
         {
             SetMemoryEntry(key, bytes, options.CacheDuration);
@@ -259,35 +266,45 @@ public sealed class LuminaImageCache : ILuminaImageCache
         }
     }
 
-    private bool TryGetMemoryEntry(string key, out byte[]? bytes)
+    private bool TryGetMemoryEntry(string key, TimeSpan duration, out Entry? entry)
     {
         lock (_memoryGate)
         {
-            if (!_memoryMap.TryGetValue(key, out LinkedListNode<MemoryEntry>? node))
+            if (!_memoryMap.TryGetValue(key, out LinkedListNode<Entry>? node))
             {
-                bytes = null;
+                entry = null;
                 return false;
             }
 
-            if (node.Value.ExpiresAt <= DateTimeOffset.UtcNow)
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (node.Value.ExpiresAt <= now)
             {
                 RemoveMemoryNode(node);
-                bytes = null;
+                entry = null;
+                return false;
+            }
+            if (duration <= TimeSpan.Zero || now - node.Value.CreatedAt >= duration)
+            {
+                entry = null;
                 return false;
             }
 
             _memoryLru.Remove(node);
             _memoryLru.AddFirst(node);
-            bytes = node.Value.Bytes;
+            entry = node.Value;
             return true;
         }
     }
 
-    private void SetMemoryEntry(string key, byte[] bytes, TimeSpan duration)
+    private void SetMemoryEntry(string key, byte[] bytes, TimeSpan duration, DateTimeOffset? createdAt = null)
     {
+        if (duration <= TimeSpan.Zero)
+        {
+            return;
+        }
         lock (_memoryGate)
         {
-            if (_memoryMap.TryGetValue(key, out LinkedListNode<MemoryEntry>? existing))
+            if (_memoryMap.TryGetValue(key, out LinkedListNode<Entry>? existing))
             {
                 RemoveMemoryNode(existing);
             }
@@ -297,8 +314,9 @@ public sealed class LuminaImageCache : ILuminaImageCache
                 return;
             }
 
-            MemoryEntry entry = new(key, bytes, DateTimeOffset.UtcNow.Add(duration));
-            LinkedListNode<MemoryEntry> node = new(entry);
+            DateTimeOffset created = createdAt ?? DateTimeOffset.UtcNow;
+            Entry entry = new(key, bytes, created, AddExpiration(created, duration));
+            LinkedListNode<Entry> node = new(entry);
             _memoryLru.AddFirst(node);
             _memoryMap[key] = node;
             _memorySizeBytes += bytes.LongLength;
@@ -314,7 +332,7 @@ public sealed class LuminaImageCache : ILuminaImageCache
         }
     }
 
-    private void RemoveMemoryNode(LinkedListNode<MemoryEntry> node)
+    private void RemoveMemoryNode(LinkedListNode<Entry> node)
     {
         _memoryLru.Remove(node);
         _memoryMap.Remove(node.Value.Key);
@@ -335,7 +353,7 @@ public sealed class LuminaImageCache : ILuminaImageCache
             : 256L * Megabyte;
     }
 
-    private static async Task<byte[]?> TryReadFreshCacheAsync(string cacheFile, TimeSpan duration, CancellationToken cancellationToken)
+    private static async Task<Entry?> TryReadFreshCacheAsync(string key, string cacheFile, TimeSpan duration, CancellationToken cancellationToken)
     {
         if (!File.Exists(cacheFile) || duration <= TimeSpan.Zero)
         {
@@ -344,13 +362,12 @@ public sealed class LuminaImageCache : ILuminaImageCache
         DateTime lastWrite = File.GetLastWriteTimeUtc(cacheFile);
         if (DateTime.UtcNow - lastWrite > duration)
         {
-            TryDeleteFile(cacheFile);
             return null;
         }
         try
         {
             byte[] bytes = await File.ReadAllBytesAsync(cacheFile, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-            return (bytes.Length != 0) ? bytes : null;
+            return bytes.Length != 0 ? new Entry(key, bytes, lastWrite, AddExpiration(new DateTimeOffset(lastWrite), duration)) : null;
         }
         catch (OperationCanceledException)
         {
@@ -360,6 +377,18 @@ public sealed class LuminaImageCache : ILuminaImageCache
         {
             return null;
         }
+    }
+
+    internal static DateTimeOffset AddExpiration(DateTimeOffset created, TimeSpan duration)
+    {
+        if (duration <= TimeSpan.Zero)
+        {
+            return created;
+        }
+
+        return duration >= DateTimeOffset.MaxValue - created
+            ? DateTimeOffset.MaxValue
+            : created.Add(duration);
     }
 
     private static async Task WriteCacheFileAtomicAsync(string cacheFile, byte[] bytes, CancellationToken cancellationToken)
@@ -469,7 +498,7 @@ public sealed class LuminaImageCache : ILuminaImageCache
                     {
                         continue;
                     }
-                    entries.Add(new DiskEntry(file, info.Length, info.LastWriteTimeUtc));
+                    entries.Add(new DiskEntry(file, info.Length, info.LastAccessTimeUtc));
                     totalBytes += info.Length;
                 }
                 catch (IOException)
@@ -489,7 +518,7 @@ public sealed class LuminaImageCache : ILuminaImageCache
         }
 
         long targetBytes = (long)(capacity * 0.85);
-        entries.Sort(static (left, right) => left.LastWriteTimeUtc.CompareTo(right.LastWriteTimeUtc));
+        entries.Sort(static (left, right) => left.LastAccessTimeUtc.CompareTo(right.LastAccessTimeUtc));
         foreach (DiskEntry entry in entries)
         {
             if (totalBytes <= targetBytes)
@@ -564,10 +593,10 @@ public sealed class LuminaImageCache : ILuminaImageCache
     {
         try
         {
-            DateTime lastWrite = File.GetLastWriteTimeUtc(cacheFile);
-            if (DateTime.UtcNow - lastWrite >= TimeSpan.FromHours(24))
+            DateTime lastAccess = File.GetLastAccessTimeUtc(cacheFile);
+            if (DateTime.UtcNow - lastAccess >= TimeSpan.FromHours(24))
             {
-                File.SetLastWriteTimeUtc(cacheFile, DateTime.UtcNow);
+                File.SetLastAccessTimeUtc(cacheFile, DateTime.UtcNow);
             }
         }
         catch

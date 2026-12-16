@@ -235,6 +235,16 @@ public class LuminaRangeSlider : TemplatedControl
         e.Handled = true;
     }
 
+    protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
+    {
+        base.OnPointerCaptureLost(e);
+        if (_isDragging)
+        {
+            _isDragging = false;
+            InvalidateVisual();
+        }
+    }
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);

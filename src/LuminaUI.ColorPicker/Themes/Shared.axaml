@@ -212,31 +212,28 @@
     <Setter Property="Padding" Value="0" />
   </Style>
 
-  <Style Selector="ColorPicker /template/ TabControl#PART_TabControl">
+  <Style Selector="ColorView /template/ TabControl#PART_TabControl">
     <Setter Property="MaxWidth" Value="310" />
     <Setter Property="MaxHeight" Value="292" />
   </Style>
 
-  <Style Selector="ColorPicker /template/ ColorPreviewer">
+  <Style Selector="ColorView /template/ ColorPreviewer">
     <Setter Property="MaxHeight" Value="42" />
   </Style>
 
-  <Style Selector="ColorView /template/ Border#PART_TabStripHost,
-                   ColorPicker /template/ Border#PART_TabStripHost">
+  <Style Selector="ColorView /template/ TabControl#PART_TabControl /template/ Border#PART_TabStripHost">
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderBrush" Value="Transparent" />
     <Setter Property="BorderThickness" Value="0" />
   </Style>
 
-  <Style Selector="ColorView /template/ Border#PART_ContentBorder,
-                   ColorPicker /template/ Border#PART_ContentBorder">
+  <Style Selector="ColorView /template/ TabControl#PART_TabControl /template/ Border#PART_ContentBorder">
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderBrush" Value="Transparent" />
     <Setter Property="BorderThickness" Value="0" />
   </Style>
 
-  <Style Selector="ColorView /template/ Border#PART_Separator,
-                   ColorPicker /template/ Border#PART_Separator">
+  <Style Selector="ColorView /template/ TabControl#PART_TabControl /template/ Border#PART_Separator">
     <Setter Property="Background" Value="{DynamicResource LuminaDividerBrush}" />
   </Style>
 

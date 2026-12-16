@@ -145,16 +145,22 @@ public class LuminaFloatingWindow : Window
                 var display = XOpenDisplay(IntPtr.Zero);
                 if (display != IntPtr.Zero)
                 {
-                    if (IsLocked)
+                    try
                     {
-                        XShapeCombineRectanglesEmpty(display, xid, ShapeInput, 0, 0, IntPtr.Zero, 0, ShapeSet, 0);
+                        if (IsLocked)
+                        {
+                            XShapeCombineRectanglesEmpty(display, xid, ShapeInput, 0, 0, IntPtr.Zero, 0, ShapeSet, 0);
+                        }
+                        else
+                        {
+                            var rect = new XRectangle { x = 0, y = 0, width = (ushort)Math.Clamp(Bounds.Width, 0, ushort.MaxValue), height = (ushort)Math.Clamp(Bounds.Height, 0, ushort.MaxValue) };
+                            XShapeCombineRectangles(display, xid, ShapeInput, 0, 0, ref rect, 1, ShapeSet, 0);
+                        }
                     }
-                    else
+                    finally
                     {
-                        var rect = new XRectangle { x = 0, y = 0, width = (ushort)Bounds.Width, height = (ushort)Bounds.Height };
-                        XShapeCombineRectangles(display, xid, ShapeInput, 0, 0, ref rect, 1, ShapeSet, 0);
+                        XCloseDisplay(display);
                     }
-                    XCloseDisplay(display);
                 }
             }
             catch { }
@@ -166,9 +172,13 @@ public class LuminaFloatingWindow : Window
         if (Screens.Primary is { } primaryScreen)
         {
             var workingArea = primaryScreen.WorkingArea;
-            var x = workingArea.X + (workingArea.Width - Width) / 2;
-            var y = workingArea.Bottom - Height - offset;
-            Position = new PixelPoint((int)x, (int)y);
+            var scaling = RenderScaling > 0 ? RenderScaling : (primaryScreen.Scaling > 0 ? primaryScreen.Scaling : 1.0);
+            var dipWidth = double.IsFinite(Width) && Width > 0 ? Width : Bounds.Width;
+            var dipHeight = double.IsFinite(Height) && Height > 0 ? Height : Bounds.Height;
+            var safeOffset = double.IsFinite(offset) ? offset : 0.0;
+            var x = workingArea.X + (workingArea.Width - dipWidth * scaling) / 2.0;
+            var y = workingArea.Bottom - (dipHeight + safeOffset) * scaling;
+            Position = new PixelPoint((int)Math.Round(x), (int)Math.Round(y));
         }
     }
 
@@ -177,9 +187,12 @@ public class LuminaFloatingWindow : Window
         if (Screens.Primary is { } primaryScreen)
         {
             var workingArea = primaryScreen.WorkingArea;
-            var x = workingArea.X + (workingArea.Width - Width) / 2;
-            var y = workingArea.Y + (workingArea.Height - Height) / 2;
-            Position = new PixelPoint((int)x, (int)y);
+            var scaling = RenderScaling > 0 ? RenderScaling : (primaryScreen.Scaling > 0 ? primaryScreen.Scaling : 1.0);
+            var dipWidth = double.IsFinite(Width) && Width > 0 ? Width : Bounds.Width;
+            var dipHeight = double.IsFinite(Height) && Height > 0 ? Height : Bounds.Height;
+            var x = workingArea.X + (workingArea.Width - dipWidth * scaling) / 2.0;
+            var y = workingArea.Y + (workingArea.Height - dipHeight * scaling) / 2.0;
+            Position = new PixelPoint((int)Math.Round(x), (int)Math.Round(y));
         }
     }
 }

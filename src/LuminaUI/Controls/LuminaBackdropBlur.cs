@@ -107,7 +107,7 @@ public sealed class LuminaBackdropBlur : Control
     private void UpdateBackdrop()
     {
         Size size = Bounds.Size;
-        if (Mode == LuminaBackdropBlurMode.Off || BlurRadius <= 0.0 || size.Width <= 0.0 || size.Height <= 0.0)
+        if (Mode == LuminaBackdropBlurMode.Off || !double.IsFinite(BlurRadius) || BlurRadius <= 0.0 || !double.IsFinite(size.Width) || !double.IsFinite(size.Height) || size.Width <= 0.0 || size.Height <= 0.0)
         {
             SetCurrentValue(BackdropEffectProperty, null);
             SetCurrentValue(ClipProperty, null);
@@ -142,11 +142,11 @@ public sealed class LuminaBackdropBlur : Control
 
     private static Geometry CreateClip(Rect rect, CornerRadius cornerRadius)
     {
-        double limit = Math.Min(rect.Width, rect.Height) / 2.0;
-        double topLeft = Math.Clamp(cornerRadius.TopLeft, 0.0, limit);
-        double topRight = Math.Clamp(cornerRadius.TopRight, 0.0, limit);
-        double bottomRight = Math.Clamp(cornerRadius.BottomRight, 0.0, limit);
-        double bottomLeft = Math.Clamp(cornerRadius.BottomLeft, 0.0, limit);
+        double limit = Math.Max(0.0, Math.Min(rect.Width, rect.Height) / 2.0);
+        double topLeft = double.IsFinite(cornerRadius.TopLeft) ? Math.Clamp(cornerRadius.TopLeft, 0.0, limit) : 0.0;
+        double topRight = double.IsFinite(cornerRadius.TopRight) ? Math.Clamp(cornerRadius.TopRight, 0.0, limit) : 0.0;
+        double bottomRight = double.IsFinite(cornerRadius.BottomRight) ? Math.Clamp(cornerRadius.BottomRight, 0.0, limit) : 0.0;
+        double bottomLeft = double.IsFinite(cornerRadius.BottomLeft) ? Math.Clamp(cornerRadius.BottomLeft, 0.0, limit) : 0.0;
 
         // The backdrop effect is clipped to the visual's layout rect. A geometry clip on top of that
         // is what makes the blur follow CornerRadius; the compositor applies it before it samples.

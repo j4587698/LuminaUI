@@ -102,26 +102,44 @@ internal static class LuminaColorPickerSheetBehavior
         }
     }
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AvaloniaColorPicker, SheetPressState> PressStates = new();
+
+    private sealed class SheetPressState
+    {
+        public bool OpenedOnPress { get; set; }
+    }
+
     private static void OnPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (sender is not AvaloniaColorPicker picker ||
             !e.GetCurrentPoint(picker).Properties.IsLeftButtonPressed ||
-            !IsSourceInsidePicker(picker, e.Source) ||
-            !TryShowSheet(picker))
+            !IsSourceInsidePicker(picker, e.Source))
         {
             return;
         }
 
+        var pressState = PressStates.GetOrCreateValue(picker);
+        if (!TryShowSheet(picker))
+        {
+            pressState.OpenedOnPress = false;
+            return;
+        }
+
+        pressState.OpenedOnPress = true;
         e.Handled = true;
     }
 
     private static void OnPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
         if (sender is AvaloniaColorPicker picker &&
-            ShouldUseSheet(picker) &&
-            IsSourceInsidePicker(picker, e.Source))
+            PressStates.TryGetValue(picker, out var pressState) &&
+            pressState.OpenedOnPress)
         {
-            e.Handled = true;
+            pressState.OpenedOnPress = false;
+            if (IsSourceInsidePicker(picker, e.Source))
+            {
+                e.Handled = true;
+            }
         }
     }
 
@@ -177,7 +195,7 @@ internal static class LuminaColorPickerSheetBehavior
     {
         picker.GetVisualDescendants().OfType<DropDownButton>().FirstOrDefault()?.Flyout?.Hide();
 
-        var colorView = CreateColorView(picker);
+        var (colorView, bindings) = CreateColorView(picker);
         var body = new Viewbox
         {
             Width = 356,
@@ -192,16 +210,23 @@ internal static class LuminaColorPickerSheetBehavior
             body,
             CreateDoneAction(picker));
 
-        return LuminaBottomSheetService.Instance.TryShow(picker, content);
+        if (!LuminaBottomSheetService.Instance.TryShow(picker, content))
+        {
+            DisposeBindings(bindings);
+            return false;
+        }
+
+        return true;
     }
 
-    private static AvaloniaColorView CreateColorView(AvaloniaColorPicker picker)
+    private static (AvaloniaColorView View, List<IDisposable> Bindings) CreateColorView(AvaloniaColorPicker picker)
     {
         var view = new AvaloniaColorView();
         var bindings = new List<IDisposable>();
+        var colorSyncState = new PropertySyncState();
 
-        Bind(view, AvaloniaColorView.ColorProperty, picker, bindings, BindingMode.TwoWay);
-        Bind(view, AvaloniaColorView.HsvColorProperty, picker, bindings, BindingMode.TwoWay);
+        Bind(view, AvaloniaColorView.ColorProperty, picker, bindings, BindingMode.TwoWay, colorSyncState);
+        Bind(view, AvaloniaColorView.HsvColorProperty, picker, bindings, BindingMode.TwoWay, colorSyncState);
         Bind(view, AvaloniaColorView.SelectedIndexProperty, picker, bindings, BindingMode.TwoWay);
 
         Bind(view, AvaloniaColorView.ColorModelProperty, picker, bindings);
@@ -230,17 +255,19 @@ internal static class LuminaColorPickerSheetBehavior
         Bind(view, AvaloniaColorView.PaletteColorsProperty, picker, bindings);
         Bind(view, AvaloniaColorView.PaletteColumnCountProperty, picker, bindings);
 
-        view.DetachedFromVisualTree += (_, _) =>
+        view.DetachedFromVisualTree += (_, _) => DisposeBindings(bindings);
+
+        return (view, bindings);
+    }
+
+    private static void DisposeBindings(List<IDisposable> bindings)
+    {
+        foreach (var binding in bindings)
         {
-            foreach (var binding in bindings)
-            {
-                binding.Dispose();
-            }
+            binding.Dispose();
+        }
 
-            bindings.Clear();
-        };
-
-        return view;
+        bindings.Clear();
     }
 
     private static void Bind(
@@ -248,15 +275,16 @@ internal static class LuminaColorPickerSheetBehavior
         AvaloniaProperty property,
         AvaloniaObject source,
         ICollection<IDisposable> bindings,
-        BindingMode mode = BindingMode.OneWay)
+        BindingMode mode = BindingMode.OneWay,
+        PropertySyncState? sharedState = null)
     {
-        var state = new PropertySyncState();
+        var state = sharedState ?? new PropertySyncState();
         CopyValue(source, target, property, state);
-        bindings.Add(source.GetObservable(property).Subscribe(new PropertySyncObserver(target, property, state)));
+        bindings.Add(source.GetObservable(property).Subscribe(new PropertySyncObserver(target, property, state, skipInitial: true)));
 
         if (mode == BindingMode.TwoWay)
         {
-            bindings.Add(target.GetObservable(property).Subscribe(new PropertySyncObserver(source, property, state)));
+            bindings.Add(target.GetObservable(property).Subscribe(new PropertySyncObserver(source, property, state, skipInitial: true)));
         }
     }
 
@@ -292,12 +320,14 @@ internal static class LuminaColorPickerSheetBehavior
         private readonly AvaloniaObject _target;
         private readonly AvaloniaProperty _property;
         private readonly PropertySyncState _state;
+        private bool _skipInitial;
 
-        public PropertySyncObserver(AvaloniaObject target, AvaloniaProperty property, PropertySyncState state)
+        public PropertySyncObserver(AvaloniaObject target, AvaloniaProperty property, PropertySyncState state, bool skipInitial = false)
         {
             _target = target;
             _property = property;
             _state = state;
+            _skipInitial = skipInitial;
         }
 
         public void OnCompleted()
@@ -310,6 +340,12 @@ internal static class LuminaColorPickerSheetBehavior
 
         public void OnNext(object? value)
         {
+            if (_skipInitial)
+            {
+                _skipInitial = false;
+                return;
+            }
+
             if (_state.IsUpdating)
             {
                 return;

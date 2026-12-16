@@ -149,7 +149,7 @@ public class LuminaTagInput : TemplatedControl
         WatermarkProperty = AvaloniaProperty.Register<LuminaTagInput, string?>(nameof(Watermark));
         SeparatorProperty = AvaloniaProperty.Register<LuminaTagInput, string>(nameof(Separator), ",");
         MaxCountProperty = AvaloniaProperty.Register<LuminaTagInput, int>(nameof(MaxCount), int.MaxValue);
-        AllowDuplicatesProperty = AvaloniaProperty.Register<LuminaTagInput, bool>(nameof(AllowDuplicates), defaultValue: false);
+        AllowDuplicatesProperty = AvaloniaProperty.Register<LuminaTagInput, bool>(nameof(AllowDuplicates), defaultValue: true);
         CommitOnLostFocusProperty = AvaloniaProperty.Register<LuminaTagInput, bool>(nameof(CommitOnLostFocus), defaultValue: true);
         CanRemoveTagsProperty = AvaloniaProperty.Register<LuminaTagInput, bool>(nameof(CanRemoveTags), defaultValue: true);
         CanInputProperty = AvaloniaProperty.Register<LuminaTagInput, bool>(nameof(CanInput), defaultValue: true);
@@ -177,7 +177,6 @@ public class LuminaTagInput : TemplatedControl
 
     public LuminaTagInput()
     {
-        AllowDuplicates = true;
         Tags = new AvaloniaList<string>();
         UpdateState();
     }
@@ -199,6 +198,16 @@ public class LuminaTagInput : TemplatedControl
             _textBox.LostFocus += OnTextBoxLostFocus;
             SyncTextBox();
         }
+        RemoveHandler(Button.ClickEvent, OnButtonClick);
+        AddHandler(Button.ClickEvent, OnButtonClick, RoutingStrategies.Bubble);
+        UpdateState();
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        SubscribeToTags(Tags);
+        RemoveHandler(Button.ClickEvent, OnButtonClick);
         AddHandler(Button.ClickEvent, OnButtonClick, RoutingStrategies.Bubble);
         UpdateState();
     }
@@ -338,11 +347,20 @@ public class LuminaTagInput : TemplatedControl
     {
         if (!string.IsNullOrEmpty(Separator) && !string.IsNullOrEmpty(PendingText) && PendingText.Contains(Separator, StringComparison.Ordinal))
         {
-            string[] parts = PendingText.Split(Separator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            foreach (string part in parts)
+            string[] parts = PendingText.Split(Separator, StringSplitOptions.None);
+            for (int i = 0; i < parts.Length; i++)
             {
-                TryAddTag(part);
+                if (string.IsNullOrWhiteSpace(parts[i]))
+                {
+                    continue;
+                }
+                if (!TryAddTag(parts[i]))
+                {
+                    PendingText = string.Join(Separator, parts.Skip(i));
+                    return;
+                }
             }
+            PendingText = string.Empty;
         }
     }
 

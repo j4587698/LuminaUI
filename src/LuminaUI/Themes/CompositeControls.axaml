@@ -1043,6 +1043,11 @@
                 <StackPanel Orientation="Horizontal"
                             Spacing="{DynamicResource LuminaPaginationSpacing}"
                             VerticalAlignment="Center">
+                    <TextBlock Text="{TemplateBinding TotalInfoText}"
+                               IsVisible="{TemplateBinding ShowTotal}"
+                               VerticalAlignment="Center"
+                               FontSize="{DynamicResource LuminaPaginationInfoFontSize}"
+                               Foreground="{DynamicResource LuminaTextMutedBrush}" />
                     <StackPanel Name="PART_ItemsHost"
                                 Orientation="Horizontal"
                                 Spacing="{DynamicResource LuminaPaginationItemsSpacing}" />
@@ -1051,6 +1056,18 @@
                                VerticalAlignment="Center"
                                FontSize="{DynamicResource LuminaPaginationInfoFontSize}"
                                Foreground="{DynamicResource LuminaTextMutedBrush}" />
+                    <ComboBox Name="PART_PageSizeSelector"
+                              ItemsSource="{TemplateBinding PageSizeOptions}"
+                              SelectedItem="{Binding PageSize, RelativeSource={RelativeSource TemplatedParent}, Mode=OneWay}"
+                              IsVisible="{TemplateBinding ShowPageSizeSelector}"
+                              VerticalAlignment="Center" />
+                    <TextBox Name="PART_QuickJumpBox"
+                             Width="56"
+                             MinHeight="28"
+                             Padding="8,4"
+                             VerticalAlignment="Center"
+                             HorizontalContentAlignment="Center"
+                             IsVisible="{TemplateBinding ShowQuickJump}" />
                 </StackPanel>
             </ControlTemplate>
         </Setter>

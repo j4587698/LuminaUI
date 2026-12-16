@@ -196,9 +196,16 @@ public class LuminaDateRangePicker : TemplatedControl
         SyncTemplate();
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        AttachTemplateHandlers();
+        SyncTemplate();
+    }
+
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        DetachTemplateHandlers();
+        DetachTemplateHandlers(clearReferences: false);
         base.OnDetachedFromVisualTree(e);
     }
 
@@ -235,6 +242,7 @@ public class LuminaDateRangePicker : TemplatedControl
 
     private void AttachTemplateHandlers()
     {
+        DetachTemplateHandlers(clearReferences: false);
         if (_startTextBox != null)
         {
             _startTextBox.LostFocus += OnTextBoxLostFocus;
@@ -263,7 +271,7 @@ public class LuminaDateRangePicker : TemplatedControl
         }
     }
 
-    private void DetachTemplateHandlers()
+    private void DetachTemplateHandlers(bool clearReferences = true)
     {
         if (_startTextBox != null)
         {
@@ -291,12 +299,15 @@ public class LuminaDateRangePicker : TemplatedControl
             _endCalendar.DatePreviewed -= OnDesktopCalendarDatePreviewed;
             _endCalendar.DisplayMonthOffsetRequested -= OnDesktopCalendarMonthMoveRequested;
         }
-        _startTextBox = null;
-        _endTextBox = null;
-        _button = null;
-        _popup = null;
-        _startCalendar = null;
-        _endCalendar = null;
+        if (clearReferences)
+        {
+            _startTextBox = null;
+            _endTextBox = null;
+            _button = null;
+            _popup = null;
+            _startCalendar = null;
+            _endCalendar = null;
+        }
     }
 
     private void OnButtonClick(object? sender, RoutedEventArgs e)

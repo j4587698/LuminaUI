@@ -22,8 +22,16 @@ using LuminaUI.Services;
 
 namespace LuminaUI.Controls;
 
+public sealed class LuminaCascaderLoadFailedEventArgs(LuminaCascaderNode node, Exception exception) : EventArgs
+{
+    public LuminaCascaderNode Node { get; } = node;
+    public Exception Exception { get; } = exception;
+}
+
 public class LuminaCascader : TemplatedControl
 {
+    public event EventHandler<LuminaCascaderLoadFailedEventArgs>? ChildrenLoadFailed;
+
     private Button? _surfaceButton;
 
     private Button? _clearButton;
@@ -313,6 +321,26 @@ public class LuminaCascader : TemplatedControl
         SyncPathFromSelectedValue();
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (_surfaceButton != null)
+        {
+            _surfaceButton.Click -= OnSurfaceClick;
+            _surfaceButton.Click += OnSurfaceClick;
+        }
+        if (_clearButton != null)
+        {
+            _clearButton.Click -= OnClearClick;
+            _clearButton.Click += OnClearClick;
+        }
+        if (_popup != null)
+        {
+            _popup.Closed -= OnPopupClosed;
+            _popup.Closed += OnPopupClosed;
+        }
+    }
+
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         if (_surfaceButton != null)
@@ -598,7 +626,7 @@ public class LuminaCascader : TemplatedControl
 
     private bool IsExpandable(LuminaCascaderNode node)
     {
-        return node.Children.Count > 0 || node.HasUnloadedChildren || node.LoadChildrenAsync != null;
+        return node.Children.Count > 0 || node.HasUnloadedChildren || (node.LoadChildrenAsync != null && !node.IsLoaded);
     }
 
     private async Task EnsureChildrenLoadedAsync(LuminaCascaderNode node)
@@ -625,8 +653,10 @@ public class LuminaCascader : TemplatedControl
             node.HasUnloadedChildren = false;
             node.IsLoaded = true;
         }
-        catch
+        catch (Exception ex)
         {
+            System.Diagnostics.Trace.TraceError("LuminaCascader failed to load children for '{0}': {1}", node.Label, ex);
+            ChildrenLoadFailed?.Invoke(this, new LuminaCascaderLoadFailedEventArgs(node, ex));
         }
         finally
         {
@@ -928,17 +958,24 @@ public class LuminaCascader : TemplatedControl
         button.IsEnabled = CanSelectNode(node) || IsExpandable(node);
         button.Click += async (_, e) =>
         {
-            if (IsExpandable(node))
-            {
-                SetActiveNode(node);
-                await EnsureChildrenLoadedAsync(node);
-                RefreshSheetContent();
-            }
-            else if (CanSelectNode(node))
-            {
-                SelectNode(node);
-            }
             e.Handled = true;
+            try
+            {
+                if (IsExpandable(node))
+                {
+                    SetActiveNode(node);
+                    await EnsureChildrenLoadedAsync(node);
+                    RefreshSheetContent();
+                }
+                else if (CanSelectNode(node))
+                {
+                    SelectNode(node);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.TraceError("LuminaCascader sheet node click failed: {0}", ex);
+            }
         };
         return button;
     }

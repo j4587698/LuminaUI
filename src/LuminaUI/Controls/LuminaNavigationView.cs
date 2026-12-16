@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics.CodeAnalysis;
 using Avalonia;
 using Avalonia.Controls;
@@ -14,12 +15,14 @@ namespace LuminaUI.Controls;
 public class LuminaNavigationView : ItemsControl
 {
     private bool _updatingSelection;
+    private bool _isAttached;
+    private readonly HashSet<INotifyCollectionChanged> _itemSubscriptions = new();
 
     public static readonly StyledProperty<object?> SelectedItemProperty = AvaloniaProperty.Register<LuminaNavigationView, object?>(nameof(SelectedItem), null, inherits: false, BindingMode.TwoWay);
 
     public static readonly StyledProperty<string?> SelectedKeyProperty = AvaloniaProperty.Register<LuminaNavigationView, string?>(nameof(SelectedKey), null, inherits: false, BindingMode.TwoWay);
 
-    public static readonly StyledProperty<bool> IsDenseProperty = AvaloniaProperty.Register<LuminaNavigationView, bool>(nameof(IsDense), defaultValue: false);
+    public static readonly StyledProperty<bool> IsDenseProperty = LuminaNavigationItem.IsDenseProperty.AddOwner<LuminaNavigationView>();
 
     protected override Type StyleKeyOverride => typeof(ItemsControl);
 
@@ -71,24 +74,24 @@ public class LuminaNavigationView : ItemsControl
                     navItem.SetCurrentValue(LuminaNavigationItem.HeaderTemplateProperty, ItemTemplate);
                 }
             }
-            if (IsDense && !navItem.IsSet(LuminaNavigationItem.IsDenseProperty))
-            {
-                navItem.SetCurrentValue(LuminaNavigationItem.IsDenseProperty, true);
-            }
         }
     }
 
     protected override void OnAttachedToLogicalTree(LogicalTreeAttachmentEventArgs e)
     {
         base.OnAttachedToLogicalTree(e);
+        _isAttached = true;
+        UpdateItemSubscriptions();
         PseudoClasses.Set(":dense", IsDense);
         AddHandler(LuminaNavigationItem.InvokedEvent, OnItemInvoked, RoutingStrategies.Bubble);
-        Avalonia.Threading.Dispatcher.UIThread.Post(ApplySelectedKey, DispatcherPriority.Loaded);
+        Dispatcher.UIThread.Post(RefreshSelection, DispatcherPriority.Loaded);
     }
 
     protected override void OnDetachedFromLogicalTree(LogicalTreeAttachmentEventArgs e)
     {
         base.OnDetachedFromLogicalTree(e);
+        _isAttached = false;
+        UpdateItemSubscriptions();
         RemoveHandler(LuminaNavigationItem.InvokedEvent, OnItemInvoked);
     }
 
@@ -98,13 +101,6 @@ public class LuminaNavigationView : ItemsControl
         if (change.Property == IsDenseProperty)
         {
             PseudoClasses.Set(":dense", change.GetNewValue<bool>());
-            foreach (LuminaNavigationItem item in EnumerateNavigationItems(this))
-            {
-                if (!item.IsSet(LuminaNavigationItem.IsDenseProperty))
-                {
-                    item.SetCurrentValue(LuminaNavigationItem.IsDenseProperty, change.GetNewValue<bool>());
-                }
-            }
         }
         if (!_updatingSelection)
         {
@@ -118,9 +114,54 @@ public class LuminaNavigationView : ItemsControl
             }
             else if (change.Property == ItemsControl.ItemsSourceProperty)
             {
-                Avalonia.Threading.Dispatcher.UIThread.Post(ApplySelectedKey, DispatcherPriority.Loaded);
+                UpdateItemSubscriptions();
+                Dispatcher.UIThread.Post(RefreshSelection, DispatcherPriority.Loaded);
             }
         }
+    }
+
+    private void UpdateItemSubscriptions()
+    {
+        var desired = new HashSet<INotifyCollectionChanged>();
+        if (_isAttached)
+        {
+            desired.Add(Items);
+            foreach (LuminaNavigationItem item in EnumerateNavigationItems(this))
+            {
+                desired.Add(item.Items);
+            }
+        }
+        foreach (INotifyCollectionChanged stale in _itemSubscriptions)
+        {
+            if (!desired.Contains(stale))
+                stale.CollectionChanged -= OnItemsCollectionChanged;
+        }
+        foreach (INotifyCollectionChanged added in desired)
+        {
+            if (!_itemSubscriptions.Contains(added))
+                added.CollectionChanged += OnItemsCollectionChanged;
+        }
+        _itemSubscriptions.Clear();
+        _itemSubscriptions.UnionWith(desired);
+    }
+
+    private void OnItemsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        UpdateItemSubscriptions();
+        Dispatcher.UIThread.Post(RefreshSelection, DispatcherPriority.Loaded);
+    }
+
+    private void RefreshSelection()
+    {
+        if (string.IsNullOrWhiteSpace(SelectedKey) && SelectedItem is LuminaNavigationItem selected)
+        {
+            foreach (LuminaNavigationItem item in EnumerateNavigationItems(this))
+            {
+                if (ReferenceEquals(item, selected))
+                    return;
+            }
+        }
+        ApplySelectedKey();
     }
 
     private void OnItemInvoked(object? sender, RoutedEventArgs e)
@@ -164,6 +205,10 @@ public class LuminaNavigationView : ItemsControl
         _updatingSelection = true;
         try
         {
+            if (SelectedItem is LuminaNavigationItem previous && previous != item)
+            {
+                previous.IsSelected = false;
+            }
             foreach (LuminaNavigationItem navigationItem in EnumerateNavigationItems(this))
             {
                 navigationItem.IsSelected = navigationItem == item;

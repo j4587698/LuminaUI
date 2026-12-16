@@ -152,27 +152,61 @@ public class LuminaDialogService : ILuminaDialogService
                 Content = (cancelText ?? LuminaLocalization.Get("Lumina.Common.Cancel")),
                 Classes = { "Outline" }
             };
-            cancelButton.Click += (_, _) => {
-                host.CloseDialog();
-                tcs.TrySetResult(result: false);
-            };
             Button confirmButton = new Button
             {
                 Content = (confirmText ?? LuminaLocalization.Get("Lumina.Common.Confirm"))
             };
             confirmButton.Classes.Add(isDanger ? "Danger" : "Primary");
-            confirmButton.Click += (_, _) => {
-                host.CloseDialog();
-                tcs.TrySetResult(result: true);
-            };
             buttonPanel.Children.Add(cancelButton);
             buttonPanel.Children.Add(confirmButton);
             stackPanel.Children.Add(buttonPanel);
-            host.ShowDialog(new LuminaDialog
+            LuminaDialog dialog = new LuminaDialog
             {
                 Title = title,
                 Content = stackPanel
-            });
+            };
+            EventHandler<AvaloniaPropertyChangedEventArgs>? hostPropertyChanged = null;
+            bool closingFromButton = false;
+            void OnDialogDetached(object? sender, VisualTreeAttachmentEventArgs args)
+            {
+                if (!closingFromButton)
+                {
+                    CleanupAndResolve(false);
+                }
+            }
+            void CleanupAndResolve(bool result)
+            {
+                if (host is AvaloniaObject hostObj && hostPropertyChanged != null)
+                {
+                    hostObj.PropertyChanged -= hostPropertyChanged;
+                    hostPropertyChanged = null;
+                }
+                dialog.DetachedFromVisualTree -= OnDialogDetached;
+                tcs.TrySetResult(result);
+            }
+            void CloseWithResult(bool result)
+            {
+                closingFromButton = true;
+                host.CloseDialog();
+                CleanupAndResolve(result);
+            }
+            dialog.DetachedFromVisualTree += OnDialogDetached;
+            cancelButton.Click += (_, _) => CloseWithResult(false);
+            confirmButton.Click += (_, _) => CloseWithResult(true);
+            if (host is AvaloniaObject overlayHostObj)
+            {
+                hostPropertyChanged = (_, args) =>
+                {
+                    if (!closingFromButton &&
+                        (((args.Property == LuminaOverlayHost.IsDialogOpenProperty || args.Property == LuminaShell.IsDialogOpenProperty) && args.NewValue is false) ||
+                         ((args.Property == LuminaOverlayHost.DialogContentProperty || args.Property == LuminaShell.DialogContentProperty) && !ReferenceEquals(args.NewValue, dialog))))
+                    {
+                        CleanupAndResolve(false);
+                    }
+                };
+                overlayHostObj.PropertyChanged += hostPropertyChanged;
+            }
+            host.ShowDialog(dialog);
         });
         return tcs.Task;
     }

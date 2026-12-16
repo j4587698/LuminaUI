@@ -73,7 +73,7 @@ public class LuminaNotificationCardOptions : AvaloniaObject
     private static void OnCloseOnClickChanged(NotificationCard notificationCard, AvaloniaPropertyChangedEventArgs args)
     {
         notificationCard.PointerReleased -= OnNotificationCardPointerReleased;
-        if (args.NewValue is int num && num != 0)
+        if (args.NewValue is true)
         {
             notificationCard.PointerReleased += OnNotificationCardPointerReleased;
         }
@@ -82,7 +82,7 @@ public class LuminaNotificationCardOptions : AvaloniaObject
     private static void OnCompletesNotificationCloseChanged(WindowNotificationManager manager, AvaloniaPropertyChangedEventArgs args)
     {
         manager.LayoutUpdated -= OnNotificationManagerLayoutUpdated;
-        if (args.NewValue is int num && num != 0)
+        if (args.NewValue is true)
         {
             manager.LayoutUpdated += OnNotificationManagerLayoutUpdated;
         }
@@ -91,7 +91,7 @@ public class LuminaNotificationCardOptions : AvaloniaObject
     private static void OnClosesNotificationChanged(Button button, AvaloniaPropertyChangedEventArgs args)
     {
         button.Click -= OnCloseButtonClick;
-        if (args.NewValue is int num && num != 0)
+        if (args.NewValue is true)
         {
             button.Click += OnCloseButtonClick;
         }

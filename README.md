@@ -109,6 +109,20 @@ Root shells use transparent system-bar backgrounds by default while drawing edge
 
 Use `LuminaOverlayHost` directly only when an application does not use `LuminaShell` but still needs global overlays or platform safe-area handling.
 
+`LuminaCascader.ChildrenLoadFailed` reports the node and exception when asynchronous child loading fails; the node can be retried. `LuminaImage` respects the configured cache mode and duration. Application resources and built-in network memory caching support decoded-image reuse; network images retain the byte cache's original age and expiration. Local files are re-read. Custom byte caches are consulted on each load because their expiration metadata is unavailable.
+
+### Localization resources
+
+When registering a custom `ResourceManager`, specify its neutral resource language to use `LuminaLocalization.FallbackCulture` before neutral resources for missing translations:
+
+```csharp
+LuminaLocalization.RegisterResourceManager(resourceManager, CultureInfo.GetCultureInfo("fr"), priority: 100);
+```
+
+The existing overload without a neutral language keeps the resource manager's own fallback behavior, which can return neutral resources before the configured fallback culture.
+
+Language-change events and observable updates run on the Avalonia UI thread. Calls from background threads update resource lookups immediately and queue the UI notifications. An explicit neutral culture matches only itself and its descendants (for example, `zh-CN` does not match `zh-TW`).
+
 ### System back handling
 
 `LuminaShell` handles system back requests in this order: modal overlays, ordinary control handlers, the shell menu, and the navigation page stack. An ordinary overlay does not need to become a `Page`; register its existing close command directly:

@@ -48,7 +48,7 @@ public class LuminaNavigationItem : ItemsControl
 
     public static readonly StyledProperty<bool> IsExpandedProperty = AvaloniaProperty.Register<LuminaNavigationItem, bool>(nameof(IsExpanded), defaultValue: false, inherits: false, BindingMode.TwoWay);
 
-    public static readonly StyledProperty<bool> IsDenseProperty = AvaloniaProperty.Register<LuminaNavigationItem, bool>(nameof(IsDense), defaultValue: false);
+    public static readonly StyledProperty<bool> IsDenseProperty = AvaloniaProperty.Register<LuminaNavigationItem, bool>(nameof(IsDense), defaultValue: false, inherits: true);
 
     public static readonly StyledProperty<int> LevelProperty = AvaloniaProperty.Register<LuminaNavigationItem, int>(nameof(Level), defaultValue: 0);
 
@@ -138,6 +138,14 @@ public class LuminaNavigationItem : ItemsControl
 
     public LuminaNavigationItem()
     {
+        Items.CollectionChanged += (_, _) =>
+        {
+            UpdatePseudoClasses();
+            if (IsExpanded)
+            {
+                QueueExpansionRefresh();
+            }
+        };
     }
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
@@ -441,10 +449,6 @@ public class LuminaNavigationItem : ItemsControl
             }
             navItem.SetCurrentValue(LevelProperty, Level + 1);
             navItem.Classes.Set("Child", true);
-            if (IsDense && !navItem.IsSet(IsDenseProperty))
-            {
-                navItem.SetCurrentValue(IsDenseProperty, true);
-            }
         }
     }
 
@@ -459,7 +463,7 @@ public class LuminaNavigationItem : ItemsControl
 
     public bool HasNavigationChildren()
     {
-        return ItemsSource != null || Items.Count > 0;
+        return Items.Count > 0;
     }
 
     private void UpdatePseudoClasses()

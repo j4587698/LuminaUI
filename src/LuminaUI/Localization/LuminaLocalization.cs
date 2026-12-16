@@ -3,12 +3,13 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Resources;
+using Avalonia.Threading;
 
 namespace LuminaUI.Localization;
 
 public static class LuminaLocalization
 {
-    private sealed record ResourceSource(ResourceManager ResourceManager, int Priority, int Order);
+    private sealed record ResourceSource(ResourceManager ResourceManager, int Priority, int Order, CultureInfo? NeutralCulture);
 
     private readonly record struct ResourceCacheKey(string Key, string CultureName);
 
@@ -30,11 +31,22 @@ public static class LuminaLocalization
 
     private static int _nextResourceOrder;
 
+    private static long _cacheGeneration;
+
     public static CultureInfo FallbackCulture { get; private set; }
 
     public static CultureInfo CurrentCulture { get; private set; }
 
-    public static IReadOnlyList<CultureInfo> SupportedCultures => RegisteredCultures;
+    public static IReadOnlyList<CultureInfo> SupportedCultures
+    {
+        get
+        {
+            lock (SyncRoot)
+            {
+                return RegisteredCultures.ToArray();
+            }
+        }
+    }
 
     public static event EventHandler? LanguageChanged;
 
@@ -88,22 +100,48 @@ public static class LuminaLocalization
 
     public static void RegisterSupportedCulture(CultureInfo culture)
     {
-        if (!RegisteredCultures.Any(item => item.Name.Equals(culture.Name, StringComparison.OrdinalIgnoreCase)))
+        ArgumentNullException.ThrowIfNull(culture);
+        lock (SyncRoot)
         {
-            RegisteredCultures.Add(culture);
+            if (!RegisteredCultures.Any(item => item.Name.Equals(culture.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                RegisteredCultures.Add(culture);
+            }
         }
     }
 
+    /// <summary>
+    /// Registers a resource manager using its normal resource fallback behavior.
+    /// </summary>
     public static void RegisterResourceManager(ResourceManager resourceManager, int priority = 100)
     {
+        RegisterResourceManagerCore(resourceManager, priority, neutralCulture: null);
+    }
+
+    /// <summary>
+    /// Registers a resource manager with the language of its neutral resources, so the configured
+    /// fallback culture takes precedence when the current language has no translation.
+    /// </summary>
+    public static void RegisterResourceManager(ResourceManager resourceManager, CultureInfo neutralCulture, int priority = 100)
+    {
+        ArgumentNullException.ThrowIfNull(neutralCulture);
+        RegisterResourceManagerCore(resourceManager, priority, neutralCulture);
+    }
+
+    private static void RegisterResourceManagerCore(ResourceManager resourceManager, int priority, CultureInfo? neutralCulture)
+    {
         ArgumentNullException.ThrowIfNull(resourceManager, "resourceManager");
-        ResourceSources.Add(new ResourceSource(resourceManager, priority, _nextResourceOrder++));
-        ResourceSources.Sort((ResourceSource left, ResourceSource right) =>
+        lock (SyncRoot)
         {
-            int num = right.Priority.CompareTo(left.Priority);
-            return (num != 0) ? num : right.Order.CompareTo(left.Order);
-        });
-        ClearResourceCache();
+            ResourceSources.Add(new ResourceSource(resourceManager, priority, _nextResourceOrder++, neutralCulture));
+            ResourceSources.Sort((ResourceSource left, ResourceSource right) =>
+            {
+                int num = right.Priority.CompareTo(left.Priority);
+                return (num != 0) ? num : right.Order.CompareTo(left.Order);
+            });
+            ResourceCache.Clear();
+            _cacheGeneration++;
+        }
         NotifyLanguageChanged();
     }
 
@@ -115,6 +153,7 @@ public static class LuminaLocalization
 
     public static string Get(string key, CultureInfo culture)
     {
+        ArgumentNullException.ThrowIfNull(culture);
         string value;
         return TryGet(key, culture, out value) ? value : string.Empty;
     }
@@ -126,21 +165,29 @@ public static class LuminaLocalization
         {
             return false;
         }
-        if (TryGet(key, CurrentCulture, out value))
+        CultureInfo current = CurrentCulture;
+        CultureInfo fallback = FallbackCulture;
+        if (!current.Name.Equals(fallback.Name, StringComparison.OrdinalIgnoreCase))
         {
-            return true;
+            string? exact = GetResourceString(key, current, allowNeutralFallback: false);
+            if (!string.IsNullOrEmpty(exact))
+            {
+                value = exact;
+                return true;
+            }
         }
-        return TryGet(key, FallbackCulture, out value);
+        return TryGet(key, fallback, out value);
     }
 
     public static bool TryGet(string key, CultureInfo culture, out string value)
     {
+        ArgumentNullException.ThrowIfNull(culture);
         value = string.Empty;
         if (string.IsNullOrWhiteSpace(key))
         {
             return false;
         }
-        value = GetResourceString(key, culture) ?? string.Empty;
+        value = GetResourceString(key, culture, allowNeutralFallback: true) ?? string.Empty;
         return value.Length > 0;
     }
 
@@ -167,49 +214,98 @@ public static class LuminaLocalization
 
     private static CultureInfo? FindSupportedCulture(CultureInfo culture)
     {
+        CultureInfo[] snapshot;
+        lock (SyncRoot)
+        {
+            snapshot = RegisteredCultures.ToArray();
+        }
         CultureInfo current = culture;
         while (!string.IsNullOrEmpty(current.Name))
         {
-            CultureInfo? exact = RegisteredCultures.FirstOrDefault(item => item.Name.Equals(current.Name, StringComparison.OrdinalIgnoreCase));
+            CultureInfo? exact = snapshot.FirstOrDefault(item => item.Name.Equals(current.Name, StringComparison.OrdinalIgnoreCase));
             if (exact != null)
             {
                 return exact;
             }
             current = current.Parent;
         }
-        return RegisteredCultures.FirstOrDefault(item => item.TwoLetterISOLanguageName.Equals(culture.TwoLetterISOLanguageName, StringComparison.OrdinalIgnoreCase));
+        return snapshot.FirstOrDefault(item => item.TwoLetterISOLanguageName.Equals(culture.TwoLetterISOLanguageName, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static string? GetResourceString(string key, CultureInfo culture)
+    private static string? GetResourceString(string key, CultureInfo culture, bool allowNeutralFallback)
     {
-        var cacheKey = new ResourceCacheKey(key, culture.Name);
+        ArgumentNullException.ThrowIfNull(culture);
+        string cacheCulture = allowNeutralFallback ? culture.Name : $"strict:{culture.Name}";
+        var cacheKey = new ResourceCacheKey(key, cacheCulture);
+        long capturedGeneration;
+        ResourceSource[] sourcesSnapshot;
         lock (SyncRoot)
         {
             if (ResourceCache.TryGetValue(cacheKey, out var cachedValue))
             {
                 return cachedValue.Length == 0 ? null : cachedValue;
             }
+            capturedGeneration = _cacheGeneration;
+            sourcesSnapshot = ResourceSources.ToArray();
         }
 
-        string value = GetResourceStringCore(key, culture) ?? string.Empty;
+        string value = GetResourceStringCore(sourcesSnapshot, key, culture, allowNeutralFallback) ?? string.Empty;
         lock (SyncRoot)
         {
-            ResourceCache[cacheKey] = value;
+            if (_cacheGeneration == capturedGeneration)
+            {
+                ResourceCache[cacheKey] = value;
+            }
         }
 
         return value.Length == 0 ? null : value;
     }
 
-    private static string? GetResourceStringCore(string key, CultureInfo culture)
+    private static string? GetResourceStringCore(ResourceSource[] sources, string key, CultureInfo culture, bool allowNeutralFallback)
     {
-        foreach (ResourceSource source in ResourceSources)
+        foreach (ResourceSource source in sources)
         {
             try
             {
-                string? value = source.ResourceManager.GetString(key, culture);
-                if (!string.IsNullOrEmpty(value))
+                if (allowNeutralFallback || source.NeutralCulture is null)
                 {
-                    return value;
+                    string? value = source.ResourceManager.GetString(key, culture);
+                    if (!string.IsNullOrEmpty(value))
+                    {
+                        return value;
+                    }
+                }
+                else
+                {
+                    ResourceSet? neutral = TryGetResourceSet(source.ResourceManager, CultureInfo.InvariantCulture);
+                    bool useNeutral = false;
+                    for (CultureInfo ancestor = culture; !string.IsNullOrEmpty(ancestor.Name); ancestor = ancestor.Parent)
+                    {
+                        if (ancestor.Name.Equals(source.NeutralCulture.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            useNeutral = true;
+                            break;
+                        }
+                    }
+                    CultureInfo current = culture;
+                    while (!string.IsNullOrEmpty(current.Name))
+                    {
+                        ResourceSet? set = TryGetResourceSet(source.ResourceManager, current);
+                        string? value = set != neutral || useNeutral ? set?.GetString(key, source.ResourceManager.IgnoreCase) : null;
+                        if (!string.IsNullOrEmpty(value))
+                        {
+                            return value;
+                        }
+                        current = current.Parent;
+                    }
+                    if (useNeutral)
+                    {
+                        string? value = neutral?.GetString(key, source.ResourceManager.IgnoreCase);
+                        if (!string.IsNullOrEmpty(value))
+                        {
+                            return value;
+                        }
+                    }
                 }
             }
             catch (MissingManifestResourceException)
@@ -217,6 +313,19 @@ public static class LuminaLocalization
             }
         }
         return null;
+    }
+
+    private static ResourceSet? TryGetResourceSet(ResourceManager manager, CultureInfo culture)
+    {
+        try
+        {
+            return manager.GetResourceSet(culture, createIfNotExists: true, tryParents: false);
+        }
+        catch (MissingManifestResourceException)
+        {
+            // A manager can contain satellite resources without a neutral manifest.
+            return null;
+        }
     }
 
     private static void ApplyThreadCulture(CultureInfo culture)
@@ -232,11 +341,19 @@ public static class LuminaLocalization
         lock (SyncRoot)
         {
             ResourceCache.Clear();
+            _cacheGeneration++;
         }
     }
 
     private static void NotifyLanguageChanged()
     {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(NotifyLanguageChanged);
+            return;
+        }
+
+        ApplyThreadCulture(CurrentCulture);
         LocalizedStringObservable[] observables;
         lock (SyncRoot)
         {
@@ -271,7 +388,22 @@ public static class LuminaLocalization
                 _observers.Add(observer);
             }
 
-            observer.OnNext(GetValue());
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                observer.OnNext(GetValue());
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    lock (_observers)
+                    {
+                        if (!_observers.Contains(observer))
+                            return;
+                    }
+                    observer.OnNext(GetValue());
+                });
+            }
             return new Subscription(this, observer);
         }
 
@@ -338,7 +470,7 @@ public static class LuminaLocalization
         RegisteredCultures = [DefaultFallbackCulture, CultureInfo.GetCultureInfo("zh-CN")];
         ResourceSources =
         [
-            new ResourceSource(new ResourceManager(CoreResourceBaseName, typeof(LuminaLocalization).Assembly), 0, 0)
+            new ResourceSource(new ResourceManager(CoreResourceBaseName, typeof(LuminaLocalization).Assembly), 0, 0, CultureInfo.GetCultureInfo("en"))
         ];
         _nextResourceOrder = 1;
         FallbackCulture = DefaultFallbackCulture;

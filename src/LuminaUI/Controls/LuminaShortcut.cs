@@ -8,6 +8,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
+using Avalonia.VisualTree;
 
 namespace LuminaUI.Controls;
 
@@ -20,6 +21,8 @@ public sealed class LuminaShortcut
         private InputElement? _element;
 
         private LuminaShortcutCollection? _shortcuts;
+
+        private bool _visualLifecycleHooked;
 
         public bool HasShortcuts => _shortcuts?.Count > 0;
 
@@ -40,12 +43,41 @@ public sealed class LuminaShortcut
             _element = element;
             _shortcuts = shortcuts;
 
-            if (_shortcuts != null)
+            if (!_visualLifecycleHooked && element is Visual visual)
+            {
+                _visualLifecycleHooked = true;
+                visual.AttachedToVisualTree += OnVisualAttached;
+                visual.DetachedFromVisualTree += OnVisualDetached;
+            }
+
+            if (_shortcuts != null && (element is not Visual v || v.IsAttachedToVisualTree()))
             {
                 _shortcuts.CollectionChanged += OnShortcutsCollectionChanged;
             }
 
             SyncShortcutLogicalParents();
+        }
+
+        private void OnVisualAttached(object? sender, VisualTreeAttachmentEventArgs e)
+        {
+            if (_shortcuts != null)
+            {
+                _shortcuts.CollectionChanged -= OnShortcutsCollectionChanged;
+                _shortcuts.CollectionChanged += OnShortcutsCollectionChanged;
+            }
+            SyncShortcutLogicalParents();
+            if (_element != null)
+            {
+                UpdateSubscription(_element);
+            }
+        }
+
+        private void OnVisualDetached(object? sender, VisualTreeAttachmentEventArgs e)
+        {
+            if (_shortcuts != null)
+            {
+                _shortcuts.CollectionChanged -= OnShortcutsCollectionChanged;
+            }
         }
 
         private void OnShortcutsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)

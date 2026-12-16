@@ -558,6 +558,27 @@
         </Setter>
     </ControlTheme>
 
+    <ControlTheme x:Key="{x:Type lumina:LuminaDisableContainer}" TargetType="lumina:LuminaDisableContainer">
+        <Setter Property="OverlayBackground" Value="Transparent" />
+        <Setter Property="Template">
+            <ControlTemplate TargetType="lumina:LuminaDisableContainer">
+                <Grid>
+                    <ContentPresenter Name="PART_ContentPresenter"
+                                      Content="{TemplateBinding Content}"
+                                      ContentTemplate="{TemplateBinding ContentTemplate}"
+                                      Opacity="{TemplateBinding EffectiveContentOpacity}"
+                                      IsEnabled="{Binding !IsDisabled, RelativeSource={RelativeSource TemplatedParent}}" />
+                    <Border Name="PART_DisableOverlay"
+                            IsVisible="{TemplateBinding IsDisabled}"
+                            Background="{TemplateBinding OverlayBackground}"
+                            CornerRadius="{DynamicResource LuminaLoadingContainerOverlayCornerRadius}"
+                            ToolTip.Tip="{TemplateBinding DisabledTip}"
+                            Cursor="No" />
+                </Grid>
+            </ControlTemplate>
+        </Setter>
+    </ControlTheme>
+
     <ControlTheme x:Key="{x:Type lumina:LuminaSkeletonContainer}" TargetType="lumina:LuminaSkeletonContainer">
         <Setter Property="Template">
             <ControlTemplate TargetType="lumina:LuminaSkeletonContainer">

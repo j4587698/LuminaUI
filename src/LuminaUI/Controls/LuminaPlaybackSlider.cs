@@ -253,11 +253,17 @@ public class LuminaPlaybackSlider : RangeBase
 
     private double Clamp(double value)
     {
-        if (double.IsNaN(value))
+        double min = double.IsFinite(Minimum) ? Minimum : 0.0;
+        double max = double.IsFinite(Maximum) ? Maximum : min;
+        if (max < min)
         {
-            return Minimum;
+            (min, max) = (max, min);
         }
-        return Math.Clamp(value, Minimum, Maximum);
+        if (!double.IsFinite(value))
+        {
+            return min;
+        }
+        return Math.Clamp(value, min, max);
     }
 
     private static void DrawRoundedLayer(DrawingContext context, Rect trackRect, double ratio, IBrush brush, double radius)

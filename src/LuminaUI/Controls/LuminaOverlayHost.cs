@@ -471,6 +471,7 @@ public class LuminaOverlayHost : ContentControl, ILuminaOverlayHost
         SyncTopLevelSafeAreaMode();
         SyncInsetsManagerSubscription();
         UpdateSafeAreaPadding();
+        AttachOverlayHandlers();
         _overlayInputPaneAvoidance.AttachToVisualTree();
 
         if (_topLevel != null)
@@ -499,7 +500,7 @@ public class LuminaOverlayHost : ContentControl, ILuminaOverlayHost
         }
         _topLevel = null;
         _overlayInputPaneAvoidance.DetachFromVisualTree();
-        DetachOverlayHandlers();
+        DetachOverlayHandlers(clearReferences: false);
         base.OnDetachedFromVisualTree(e);
         UnregisterAttachedOverlayHost();
     }
@@ -507,22 +508,11 @@ public class LuminaOverlayHost : ContentControl, ILuminaOverlayHost
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
     {
         base.OnApplyTemplate(e);
-        DetachOverlayHandlers();
+        DetachOverlayHandlers(clearReferences: true);
         _dialogOverlay = e.NameScope.FindRequired<Control>("PART_DialogOverlay");
-        if (_dialogOverlay != null)
-        {
-            _dialogOverlay.AddHandler(InputElement.PointerPressedEvent, OnDialogOverlayPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
-        }
         _bottomSheetOverlay = e.NameScope.FindRequired<Control>("PART_BottomSheetOverlay");
-        if (_bottomSheetOverlay != null)
-        {
-            _bottomSheetOverlay.AddHandler(InputElement.PointerPressedEvent, OnBottomSheetOverlayPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
-        }
         _drawerOverlay = e.NameScope.FindRequired<Control>("PART_DrawerOverlay");
-        if (_drawerOverlay != null)
-        {
-            _drawerOverlay.AddHandler(InputElement.PointerPressedEvent, OnDrawerOverlayPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
-        }
+        AttachOverlayHandlers();
         _toastPresenter = e.NameScope.FindRequired<ContentPresenter>("PART_ToastPresenter");
         if (_toastPresenter != null)
         {
@@ -999,22 +989,41 @@ public class LuminaOverlayHost : ContentControl, ILuminaOverlayHost
         return false;
     }
 
-    private void DetachOverlayHandlers()
+    private void AttachOverlayHandlers()
     {
         if (_dialogOverlay != null)
         {
             _dialogOverlay.RemoveHandler(InputElement.PointerPressedEvent, OnDialogOverlayPointerPressed);
-            _dialogOverlay = null;
+            _dialogOverlay.AddHandler(InputElement.PointerPressedEvent, OnDialogOverlayPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         }
         if (_bottomSheetOverlay != null)
         {
             _bottomSheetOverlay.RemoveHandler(InputElement.PointerPressedEvent, OnBottomSheetOverlayPointerPressed);
-            _bottomSheetOverlay = null;
+            _bottomSheetOverlay.AddHandler(InputElement.PointerPressedEvent, OnBottomSheetOverlayPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         }
         if (_drawerOverlay != null)
         {
             _drawerOverlay.RemoveHandler(InputElement.PointerPressedEvent, OnDrawerOverlayPointerPressed);
-            _drawerOverlay = null;
+            _drawerOverlay.AddHandler(InputElement.PointerPressedEvent, OnDrawerOverlayPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
+        }
+    }
+
+    private void DetachOverlayHandlers(bool clearReferences)
+    {
+        if (_dialogOverlay != null)
+        {
+            _dialogOverlay.RemoveHandler(InputElement.PointerPressedEvent, OnDialogOverlayPointerPressed);
+            if (clearReferences) _dialogOverlay = null;
+        }
+        if (_bottomSheetOverlay != null)
+        {
+            _bottomSheetOverlay.RemoveHandler(InputElement.PointerPressedEvent, OnBottomSheetOverlayPointerPressed);
+            if (clearReferences) _bottomSheetOverlay = null;
+        }
+        if (_drawerOverlay != null)
+        {
+            _drawerOverlay.RemoveHandler(InputElement.PointerPressedEvent, OnDrawerOverlayPointerPressed);
+            if (clearReferences) _drawerOverlay = null;
         }
     }
 
