@@ -123,7 +123,13 @@ public sealed class SandboxNotificationItem
 
     public void StopAutoClose()
     {
-        _autoCloseCancellation.Cancel();
+        try
+        {
+            _autoCloseCancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private async Task AutoCloseAsync()
@@ -135,6 +141,13 @@ public sealed class SandboxNotificationItem
         }
         catch (OperationCanceledException)
         {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            _autoCloseCancellation.Dispose();
         }
     }
 }

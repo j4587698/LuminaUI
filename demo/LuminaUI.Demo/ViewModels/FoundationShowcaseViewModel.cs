@@ -10,7 +10,7 @@ public partial class FoundationShowcaseViewModel : ObservableObject
     public FoundationShowcaseViewModel()
     {
         RefreshValidationErrors();
-        LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        DemoWeakEvents.SubscribeLanguageChanged(this, vm => vm.OnLanguageChanged(null, EventArgs.Empty));
     }
 
     [ObservableProperty]

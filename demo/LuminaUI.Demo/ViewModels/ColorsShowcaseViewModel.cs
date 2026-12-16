@@ -48,7 +48,7 @@ public partial class ColorsShowcaseViewModel : ObservableObject
         _copyToClipboardAsync = copyToClipboardAsync;
         _copyResourceCommand = new AsyncRelayCommand<string?>(CopyResourceAsync);
         Refresh();
-        LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        DemoWeakEvents.SubscribeLanguageChanged(this, vm => vm.OnLanguageChanged(null, EventArgs.Empty));
     }
 
     partial void OnCopyStatusChanged(string value)

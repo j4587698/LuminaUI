@@ -26,8 +26,10 @@ public partial class ImageShowcaseViewModel : ObservableObject
 
     public string CustomCacheImageUrl { get; } = "https://picsum.photos/seed/lumina-custom-cache/900/540";
 
+    private static readonly HttpClient SharedAuthorizedHttpClient = new(new DemoAuthorizationHandler());
+
     public ILuminaImageLoader AuthorizedHttpClientLoader { get; } =
-        LuminaImageLoader.WithHttpClient(new HttpClient(new DemoAuthorizationHandler()));
+        LuminaImageLoader.WithHttpClient(SharedAuthorizedHttpClient);
 
     public ILuminaImageLoader CustomCacheLoader { get; } =
         LuminaImageLoader.WithCache(new DemoMemoryImageCache());

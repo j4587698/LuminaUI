@@ -47,7 +47,7 @@ public partial class TextInputShowcaseViewModel : ObservableObject
         RefreshPaletteGestures();
         RefreshShortcutStatus();
         RefreshMultiShortcutStatus();
-        LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        DemoWeakEvents.SubscribeLanguageChanged(this, vm => vm.OnLanguageChanged(null, EventArgs.Empty));
     }
 
     partial void OnSaveGestureChanged(KeyGesture? value)

@@ -18,13 +18,13 @@ internal sealed class ChartDemoTexts
     {
         // The showcase view models live as long as their cached pages, i.e. for the app's
         // lifetime, like the other demo view models that listen to LanguageChanged.
-        LuminaLocalization.LanguageChanged += (_, _) =>
+        DemoWeakEvents.SubscribeLanguageChanged(this, texts =>
         {
-            foreach (Action apply in _appliers)
+            foreach (Action apply in texts._appliers)
             {
                 apply();
             }
-        };
+        });
     }
 
     public static string Get(string name) => LuminaLocalization.Get("Sandbox.Charts.Data." + name);
