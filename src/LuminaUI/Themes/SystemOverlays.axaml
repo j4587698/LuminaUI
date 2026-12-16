@@ -191,16 +191,16 @@
                                   MinHeight="{DynamicResource LuminaManagedFileChooserHeaderMinHeight}">
                                 <TextBlock Grid.Column="1"
                                            Classes="Label"
-                                           Text="{DynamicResource STRING_CHOOSER_NAME_COLUMN}" />
+                                           Text="{DynamicResource StringManagedFileChooserNameColumn}" />
                                 <TextBlock Grid.Column="2"
                                            Classes="Label"
-                                           Text="{DynamicResource STRING_CHOOSER_DATEMODIFIED_COLUMN}" />
+                                           Text="{DynamicResource StringManagedFileChooserDateModifiedColumn}" />
                                 <TextBlock Grid.Column="3"
                                            Classes="Label"
-                                           Text="{DynamicResource STRING_CHOOSER_TYPE_COLUMN}" />
+                                           Text="{DynamicResource StringManagedFileChooserTypeColumn}" />
                                 <TextBlock Grid.Column="4"
                                            Classes="Label"
-                                           Text="{DynamicResource STRING_CHOOSER_SIZE_COLUMN}" />
+                                           Text="{DynamicResource StringManagedFileChooserSizeColumn}" />
                             </Grid>
                             <ListBox Name="PART_Files"
                                      ItemsSource="{Binding Items}"
@@ -250,7 +250,7 @@
                               ColumnSpacing="{DynamicResource LuminaManagedFileChooserFooterColumnSpacing}"
                               RowSpacing="{DynamicResource LuminaManagedFileChooserFooterRowSpacing}">
                             <TextBox Text="{Binding FileName}"
-                                     PlaceholderText="{DynamicResource STRING_CHOOSER_FILE_NAME}"
+                                     PlaceholderText="{DynamicResource StringManagedFileChooserFileNamePlaceholder}"
                                      IsVisible="{Binding !SelectingFolder}" />
                             <ComboBox Grid.Column="1"
                                       MinWidth="{DynamicResource LuminaManagedFileChooserFilterMinWidth}"
@@ -258,17 +258,17 @@
                                       SelectedItem="{Binding SelectedFilter}"
                                       IsVisible="{Binding ShowFilters}" />
                             <CheckBox Grid.Row="1"
-                                      Content="{DynamicResource STRING_CHOOSER_SHOW_HIDDEN_FILES}"
+                                      Content="{DynamicResource StringManagedFileChooserShowHiddenFilesText}"
                                       IsChecked="{Binding ShowHiddenFiles}" />
                             <StackPanel Grid.Row="1"
                                         Grid.Column="1"
                                         Orientation="Horizontal"
                                         HorizontalAlignment="Right"
                                         Spacing="{DynamicResource LuminaManagedFileChooserActionsSpacing}">
-                                <Button Content="{DynamicResource STRING_CHOOSER_DIALOG_CANCEL}"
+                                <Button Content="{DynamicResource StringManagedFileChooserCancelText}"
                                         Classes="Outline"
                                         Command="{Binding Cancel}" />
-                                <Button Content="{DynamicResource STRING_CHOOSER_DIALOG_OK}"
+                                <Button Content="{DynamicResource StringManagedFileChooserOkText}"
                                         Classes="Primary"
                                         Command="{Binding Ok}" />
                             </StackPanel>
@@ -303,11 +303,11 @@
                         <StackPanel HorizontalAlignment="Right"
                                     Orientation="Horizontal"
                                     Spacing="{DynamicResource LuminaManagedFileChooserOverwriteActionsSpacing}">
-                            <Button Content="{DynamicResource STRING_CHOOSER_DIALOG_CANCEL}"
+                            <Button Content="{DynamicResource StringManagedFileChooserOverwritePromptCancelText}"
                                     Classes="Outline"
                                     IsCancel="True"
                                     Command="{Binding Cancel, RelativeSource={RelativeSource TemplatedParent}}" />
-                            <Button Content="{DynamicResource STRING_CHOOSER_DIALOG_OK}"
+                            <Button Content="{DynamicResource StringManagedFileChooserOverwritePromptConfirmText}"
                                     Classes="Primary"
                                     IsDefault="True"
                                     Command="{Binding Confirm, RelativeSource={RelativeSource TemplatedParent}}" />

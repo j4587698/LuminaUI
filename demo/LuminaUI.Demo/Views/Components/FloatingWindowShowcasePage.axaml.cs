@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
@@ -49,9 +50,20 @@ public partial class FloatingWindowShowcasePage : LuminaPage
         _karaokeTimer.Tick += OnKaraokeTick;
     }
 
-    ~FloatingWindowShowcasePage()
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        _karaokePlaying = false;
         _karaokeTimer.Stop();
+        if (KaraokePlayIcon != null)
+        {
+            KaraokePlayIcon.Kind = Material.Icons.MaterialIconKind.Play;
+        }
+        if (_demoWindow is { IsVisible: true })
+        {
+            _demoWindow.Close();
+        }
+        _demoWindow = null;
+        base.OnDetachedFromVisualTree(e);
     }
 
     private void OnKaraokeTick(object? sender, EventArgs e)
@@ -91,6 +103,11 @@ public partial class FloatingWindowShowcasePage : LuminaPage
 
     private void OnOpenDemo(object? sender, RoutedEventArgs e)
     {
+        if (TopLevel.GetTopLevel(this) is not Window)
+        {
+            return;
+        }
+
         if (_demoWindow is { IsVisible: true })
         {
             _demoWindow.Activate();

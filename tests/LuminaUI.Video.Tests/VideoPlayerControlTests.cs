@@ -27,6 +27,64 @@ namespace LuminaUI.Video.Tests;
 public class VideoPlayerControlTests
 {
     [AvaloniaFact]
+    public void BufferingPlaybackCanBePausedWhenSupported()
+    {
+        var player = new FakePlayer { State = VideoPlaybackState.Opening, CanPauseWhileOpening = true };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Content = control };
+        window.Show();
+        try
+        {
+            var play = Find<Button>(control, "PART_PlayPauseButton");
+            Assert.True(play.IsEnabled);
+            play.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(VideoPlaybackState.Paused, player.State);
+            player.State = VideoPlaybackState.Opening;
+            player.Notify(nameof(IVideoPlayer.State));
+            control.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Space });
+            Assert.Equal(VideoPlaybackState.Paused, player.State);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void BufferingPlaybackCannotBePausedWhenUnsupported()
+    {
+        var player = new FakePlayer { State = VideoPlaybackState.Opening, CanPause = false, CanPauseWhileOpening = true };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Content = control };
+        window.Show();
+        try
+        {
+            Assert.False(Find<Button>(control, "PART_PlayPauseButton").IsEnabled);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public void OpeningPlaybackIsNotPausableWithoutBackendOptIn()
+    {
+        var player = new FakePlayer { State = VideoPlaybackState.Opening };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Content = control };
+        window.Show();
+        try
+        {
+            Assert.False(Find<Button>(control, "PART_PlayPauseButton").IsEnabled);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public void ControlsOperatePlayerAndDoNotSeekOnPositionNotifications()
     {
         var player = new FakePlayer { State = VideoPlaybackState.Paused, Duration = TimeSpan.FromMinutes(2) };
@@ -641,6 +699,122 @@ public class VideoPlayerControlTests
         window.Close();
     }
 
+    [AvaloniaFact]
+    public void SpeedFlyoutRendersOptionsInDarkScopeAndUpdatesPlaybackRate()
+    {
+        var player = new FakePlayer { State = VideoPlaybackState.Paused, Duration = TimeSpan.FromMinutes(1) };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window
+        {
+            Width = 800,
+            Height = 450,
+            RequestedThemeVariant = ThemeVariant.Light,
+            Content = control,
+        };
+        window.Styles.Add(new LuminaTheme());
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var speedButton = Find<Button>(control, "PART_SpeedButton");
+        Assert.Equal("1x", speedButton.Content);
+
+        speedButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Dispatcher.UIThread.RunJobs();
+
+        // Flyout must open with a templated FlyoutPresenter, Dark ThemeVariantScope, and visible speed options.
+        var speedFlyoutField = typeof(VideoPlayerControl).GetField("speedFlyout", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var flyout = Assert.IsType<Flyout>(speedFlyoutField?.GetValue(control));
+        Assert.True(flyout.IsOpen);
+        Assert.Equal(FlyoutShowMode.Transient, flyout.ShowMode);
+        Assert.NotNull(flyout.FlyoutPresenterTheme);
+        Assert.Contains(flyout.FlyoutPresenterTheme!.Setters, s => s is Setter setter && setter.Property == Avalonia.Controls.Primitives.TemplatedControl.TemplateProperty);
+
+        var darkScope = Assert.IsType<ThemeVariantScope>(flyout.Content);
+        Assert.Equal(ThemeVariant.Dark, darkScope.RequestedThemeVariant);
+
+        var options = darkScope.GetLogicalDescendants().OfType<Button>().ToList();
+        Assert.Equal(6, options.Count);
+        var twoX = Assert.Single(options, b => Equals(b.Content, "2x"));
+        twoX.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal(2.0, player.PlaybackRate, 3);
+        Assert.Equal("2x", speedButton.Content);
+        Assert.False(flyout.IsOpen);
+
+        window.Close();
+    }
+
+    [AvaloniaFact]
+    public void StoppedStateShowsCenterPlayAndChineseFallbackErrorIsLocalized()
+    {
+        var previousCulture = LuminaLocalization.CurrentCulture;
+        LuminaLocalization.SetCulture("zh-CN");
+        var player = new FakePlayer { State = VideoPlaybackState.Stopped, Duration = TimeSpan.FromMinutes(1) };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Width = 800, Height = 450, Content = control };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            var centerPlay = Find<Button>(control, "PART_CenterPlayButton");
+            Assert.True(centerPlay.IsVisible);
+
+            centerPlay.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(VideoPlaybackState.Playing, player.State);
+            Assert.False(centerPlay.IsVisible);
+
+            var loopButton = Find<Button>(control, "PART_LoopButton");
+            loopButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(player.IsLooping);
+
+            var forwardButton = Find<Button>(control, "PART_ForwardButton");
+            forwardButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(TimeSpan.FromSeconds(10), player.Position);
+
+            var rewindButton = Find<Button>(control, "PART_RewindButton");
+            rewindButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(TimeSpan.Zero, player.Position);
+
+            player.State = VideoPlaybackState.Failed;
+            player.Notify(nameof(IVideoPlayer.State));
+            var status = Find<TextBlock>(control, "PART_StatusText");
+            Assert.Equal("错误：播放失败。", status.Text);
+        }
+        finally
+        {
+            window.Close();
+            LuminaLocalization.SetCulture(previousCulture);
+        }
+    }
+
+    [AvaloniaFact]
+    public void EnglishVariantUsesNeutralVideoResourcesBeforeChineseFallback()
+    {
+        var previousCulture = LuminaLocalization.CurrentCulture;
+        var previousFallback = LuminaLocalization.FallbackCulture;
+        var player = new FakePlayer { State = VideoPlaybackState.Failed };
+        var control = new VideoPlayerControl { Player = player };
+        var window = new Window { Width = 800, Height = 450, Content = control };
+        try
+        {
+            LuminaLocalization.SetFallbackCulture("zh-CN");
+            LuminaLocalization.SetCulture("en-GB");
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            var status = Find<TextBlock>(control, "PART_StatusText");
+            Assert.Equal("Error: Playback failed.", status.Text);
+        }
+        finally
+        {
+            window.Close();
+            LuminaLocalization.SetFallbackCulture(previousFallback);
+            LuminaLocalization.SetCulture(previousCulture);
+        }
+    }
+
     private static T Find<T>(Control parent, string name) where T : Control =>
         parent.GetVisualDescendants().OfType<T>().FirstOrDefault(x => x.Name == name)
         ?? parent.GetLogicalDescendants().OfType<T>().Single(x => x.Name == name);
@@ -656,6 +830,8 @@ public class VideoPlayerControlTests
         public TimeSpan? Duration { get; init; }
         public double BufferingProgress { get; set; }
         public bool CanSeek { get; init; } = true;
+        public bool CanPause { get; init; } = true;
+        public bool CanPauseWhileOpening { get; init; }
         public double Volume { get; set; } = 1;
         public bool IsMuted { get; set; }
         public double PlaybackRate { get; set; } = 1.0;

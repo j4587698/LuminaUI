@@ -72,6 +72,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private bool loadInFlight;
     private bool awaitingStartFile;
     private bool pendingPlayAfterRendererInit;
+    private bool pausedForCache;
     private TimeSpan? pendingSeekPosition;
     private bool disposed;
     private bool pendingMpvDestroyOnGlDeinit;
@@ -184,6 +185,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     }
 
     public VideoPlaybackState State => state;
+    public bool CanPauseWhileOpening => true;
     public TimeSpan Position => position;
     public TimeSpan? Duration => duration;
     public double BufferingProgress => bufferingProgress;
@@ -285,7 +287,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         EnsureRenderContextForPlayback();
 
         if ((state == VideoPlaybackState.Playing && fileLoadedInMpv) ||
-            (state == VideoPlaybackState.Opening && (loadInFlight || pendingPlayAfterRendererInit)))
+            (state == VideoPlaybackState.Opening && (fileLoadedInMpv || loadInFlight || pendingPlayAfterRendererInit)))
         {
             return;
         }
@@ -293,7 +295,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (state == VideoPlaybackState.Paused && fileLoadedInMpv)
         {
             MpvNative.SetFlag(mpv, "pause", false);
-            SetState(VideoPlaybackState.Playing);
+            SetState(pausedForCache ? VideoPlaybackState.Opening : VideoPlaybackState.Playing);
             return;
         }
 
@@ -315,6 +317,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
         // Start / restart loading from the beginning.
         playbackGeneration++;
+        pausedForCache = false;
         stopRequested = false;
         fileLoadedInMpv = false;
         loadInFlight = false;
@@ -389,6 +392,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
         playbackGeneration++;
         stopRequested = true;
+        pausedForCache = false;
         fileLoadedInMpv = false;
         loadInFlight = false;
         awaitingStartFile = false;
@@ -904,7 +908,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                         }
                         RefreshDurationAndPosition();
                         if (disposed || stopRequested || source is null) return;
-                        if (state == VideoPlaybackState.Opening)
+                        if (state == VideoPlaybackState.Opening && !pausedForCache)
                             SetState(VideoPlaybackState.Playing);
                         if (disposed || stopRequested || source is null) return;
                         if (!openedForCurrentSource)
@@ -1072,7 +1076,18 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 var isPaused = *(int*)prop->Data != 0;
                 if (fileLoadedInMpv && !stopRequested && state is VideoPlaybackState.Playing or VideoPlaybackState.Paused)
                 {
-                    SetState(isPaused ? VideoPlaybackState.Paused : VideoPlaybackState.Playing);
+                    SetState(isPaused ? VideoPlaybackState.Paused :
+                        pausedForCache ? VideoPlaybackState.Opening : VideoPlaybackState.Playing);
+                }
+                break;
+            }
+
+            case PropPausedForCache when prop->Format == MpvNative.MPV_FORMAT_FLAG && prop->Data != IntPtr.Zero:
+            {
+                pausedForCache = *(int*)prop->Data != 0;
+                if (fileLoadedInMpv && !stopRequested && state is VideoPlaybackState.Playing or VideoPlaybackState.Opening)
+                {
+                    SetState(pausedForCache ? VideoPlaybackState.Opening : VideoPlaybackState.Playing);
                 }
                 break;
             }
@@ -1113,6 +1128,7 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     {
         playbackGeneration++;
         stopRequested = true;
+        pausedForCache = false;
         pendingPlayAfterRendererInit = false;
         pendingSeekPosition = null;
         fileLoadedInMpv = false;
@@ -1342,9 +1358,11 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         playbackGeneration++;
         positionTimer.Stop();
         positionTimer.Tick -= OnPositionTimerTick;
-        visual?.StopForDispose();
+        var currentVisual = visual;
+        visual = null;
 
         IntPtr mpvToDestroy = IntPtr.Zero;
+        bool requestGlDispose = false;
         lock (renderLock)
         {
             if (mpv != IntPtr.Zero)
@@ -1357,9 +1375,10 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
             if (glRenderCtx != IntPtr.Zero)
             {
-                // OpenGL render contexts must be freed on the GL thread during OnOpenGlDeinit.
+                // OpenGL render contexts must be freed on the GL thread during OnOpenGlDeinit or the next GL frame.
                 MpvNative.mpv_render_context_set_update_callback(glRenderCtx, IntPtr.Zero, IntPtr.Zero);
                 pendingMpvDestroyOnGlDeinit = true;
+                requestGlDispose = true;
             }
             else if (mpv != IntPtr.Zero)
             {
@@ -1367,6 +1386,11 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 mpv = IntPtr.Zero;
             }
         }
+
+        if (requestGlDispose)
+            currentVisual?.RequestGlDispose();
+        else
+            currentVisual?.StopForDispose();
 
         if (mpvToDestroy != IntPtr.Zero)
             MpvNative.mpv_terminate_destroy(mpvToDestroy);
@@ -1376,6 +1400,5 @@ public sealed unsafe class LinuxVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             frame.Dispose();
             frame = null;
         }
-        visual = null;
     }
 }

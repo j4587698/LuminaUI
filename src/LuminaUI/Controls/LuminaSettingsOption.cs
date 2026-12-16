@@ -421,6 +421,25 @@ public class LuminaSettingsOption : Button
         AddHandler(Button.ClickEvent, OnTemplateButtonClick, RoutingStrategies.Bubble);
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (_selectPopup != null)
+        {
+            _selectPopup.Closed -= OnSelectPopupClosed;
+            _selectPopup.Closed += OnSelectPopupClosed;
+        }
+        if (_inputPopup != null)
+        {
+            _inputPopup.Closed -= OnInputPopupClosed;
+            _inputPopup.Closed += OnInputPopupClosed;
+        }
+        RemoveHandler(Button.ClickEvent, OnTemplateButtonClick);
+        AddHandler(Button.ClickEvent, OnTemplateButtonClick, RoutingStrategies.Bubble);
+        SubscribeToSelectItems(SelectItemsSource);
+        RebuildSelectOptions();
+    }
+
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         if (_selectPopup != null)
@@ -682,7 +701,18 @@ public class LuminaSettingsOption : Button
         };
         LuminaPickerResources.BindResource(checkIcon, Layoutable.WidthProperty, "LuminaSettingsOptionSheetCheckIconSize");
         LuminaPickerResources.BindResource(checkIcon, Layoutable.HeightProperty, "LuminaSettingsOptionSheetCheckIconSize");
-        checkIcon.Bind(IsVisibleProperty, option.GetObservable(LuminaSettingsSelectOptionItem.IsSelectedProperty));
+        checkIcon.IsVisible = option.IsSelected;
+        IDisposable? selectedBinding = null;
+        checkIcon.AttachedToVisualTree += (_, _) =>
+        {
+            selectedBinding?.Dispose();
+            selectedBinding = checkIcon.Bind(IsVisibleProperty, option.GetObservable(LuminaSettingsSelectOptionItem.IsSelectedProperty));
+        };
+        checkIcon.DetachedFromVisualTree += (_, _) =>
+        {
+            selectedBinding?.Dispose();
+            selectedBinding = null;
+        };
         LuminaPickerResources.BindBrush(checkIcon, PathIcon.ForegroundProperty, "LuminaPrimaryBrush");
         Grid grid = new Grid
         {

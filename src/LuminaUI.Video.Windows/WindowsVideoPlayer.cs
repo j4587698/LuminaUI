@@ -37,7 +37,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     private double buffering;
     private double volume = 1;
     private double playbackRate = 1.0;
-    private bool muted, isLooping, disposed, opened, stopped, playRequested;
+    private bool muted, isLooping, disposed, opened, stopped, playRequested, pauseRequested;
     private int availableGeneration, framePumpScheduled, generation, playbackSessionGeneration;
 
     [DllImport("d3d11.dll", ExactSpelling = true)]
@@ -104,6 +104,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
                         SetState(VideoPlaybackState.Paused);
                     SyncPlaybackSession();
                     Notify(nameof(CanPause));
+                    Notify(nameof(CanPauseWhileOpening));
                     Notify(nameof(CanSeek));
                     Opened?.Invoke(this, EventArgs.Empty);
                     if (disposed || generation != current) return;
@@ -147,6 +148,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
     public double BufferingProgress => buffering;
     public Bitmap? Frame => bitmap;
     public bool CanPause => player is not null && opened && player.PlaybackSession.CanPause;
+    public bool CanPauseWhileOpening => opened && !pauseRequested;
     public bool CanSeek => player is not null && opened && player.PlaybackSession.CanSeek;
     /// <summary>Active frame-transfer path and, when applicable, the reason for CPU fallback.</summary>
     public string RenderingMode => renderingMode;
@@ -206,9 +208,11 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
             SetState(VideoPlaybackState.Paused);
         }
         playRequested = true;
+        pauseRequested = false;
         stopped = false;
         p.Play();
         SyncPlaybackSession();
+        Notify(nameof(CanPauseWhileOpening));
         UpdateTimerState();
     }
 
@@ -218,9 +222,11 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         var p = RequirePlayer();
         if (!p.PlaybackSession.CanPause) throw new NotSupportedException("The current source cannot be paused.");
         playRequested = false;
+        pauseRequested = true;
         p.Pause();
         stopped = false;
         SyncPlaybackSession();
+        Notify(nameof(CanPauseWhileOpening));
         UpdateTimerState();
     }
 
@@ -230,12 +236,14 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         var p = RequirePlayer();
         if (!p.PlaybackSession.CanSeek || !p.PlaybackSession.CanPause) throw new NotSupportedException("The current source cannot be stopped and rewound.");
         playRequested = false;
+        pauseRequested = true;
         Interlocked.Increment(ref playbackSessionGeneration);
         p.Pause();
         p.PlaybackSession.Position = TimeSpan.Zero;
         stopped = true;
         SetPosition(TimeSpan.Zero);
         SetState(VideoPlaybackState.Stopped);
+        Notify(nameof(CanPauseWhileOpening));
         UpdateTimerState();
     }
 
@@ -365,7 +373,7 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
             {
                 MediaPlaybackState.Playing => VideoPlaybackState.Playing,
                 MediaPlaybackState.Paused => playRequested ? state : VideoPlaybackState.Paused,
-                MediaPlaybackState.Buffering => VideoPlaybackState.Opening,
+                MediaPlaybackState.Buffering => pauseRequested ? VideoPlaybackState.Paused : VideoPlaybackState.Opening,
                 _ => state
             });
         }
@@ -534,11 +542,12 @@ public sealed class WindowsVideoPlayer : IVideoPlayer, ICompositionVideoPlayer
         Interlocked.Increment(ref playbackSessionGeneration);
         Volatile.Write(ref availableGeneration, 0);
         gpu?.Reset();
-        opened = stopped = playRequested = false;
+        opened = stopped = playRequested = pauseRequested = false;
         player?.Dispose(); player = null;
         mediaSource?.Dispose(); mediaSource = null;
         ReleaseFrames();
         Notify(nameof(CanPause));
+        Notify(nameof(CanPauseWhileOpening));
         Notify(nameof(CanSeek));
     }
 

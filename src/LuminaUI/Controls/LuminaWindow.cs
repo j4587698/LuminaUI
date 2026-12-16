@@ -47,6 +47,8 @@ public class LuminaWindow : Window
 
     private bool _canClose;
 
+    private bool _isClosingCheckInProgress;
+
     public static readonly StyledProperty<object?> TitleBarLeftContentProperty = AvaloniaProperty.Register<LuminaWindow, object?>(nameof(TitleBarLeftContent));
 
     public static readonly StyledProperty<object?> TitleBarContentProperty = AvaloniaProperty.Register<LuminaWindow, object?>(nameof(TitleBarContent));
@@ -807,17 +809,42 @@ public class LuminaWindow : Window
     /// <param name="e">The event arguments for the closing event.</param>
     protected override async void OnClosing(WindowClosingEventArgs e)
     {
-        if (!_canClose)
+        if (_canClose)
         {
-            e.Cancel = true;
-            _canClose = await CanClose();
-            if (_canClose)
+            base.OnClosing(e);
+            if (e.Cancel)
             {
-                Close();
-                return;
+                _canClose = false;
             }
+            return;
         }
-        base.OnClosing(e);
+
+        e.Cancel = true;
+        if (_isClosingCheckInProgress)
+        {
+            return;
+        }
+
+        _isClosingCheckInProgress = true;
+        bool shouldClose = false;
+        try
+        {
+            shouldClose = await CanClose();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError("LuminaWindow.CanClose threw an exception: {0}", ex);
+        }
+        finally
+        {
+            _isClosingCheckInProgress = false;
+        }
+
+        if (shouldClose)
+        {
+            _canClose = true;
+            Close();
+        }
     }
 
     private static bool s_appMenuInitialized;

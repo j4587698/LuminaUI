@@ -12,7 +12,7 @@
     <ControlTheme x:Key="DataGridCellTextBoxTheme" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
         <Setter Property="VerticalAlignment" Value="Stretch" />
         <Setter Property="MinHeight" Value="20" />
-        <Style Selector="^ /template/ Border#PART_ContentPresenterBorder">
+        <Style Selector="^ /template/ Border#PART_BorderElement">
             <Setter Property="MinHeight" Value="20" />
         </Style>
     </ControlTheme>
@@ -29,10 +29,12 @@
 
         <Style Selector="^:current">
             <Setter Property="BorderBrush" Value="{DynamicResource DataGridCellCurrentBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
         </Style>
 
         <Style Selector="^:focus">
             <Setter Property="BorderBrush" Value="{DynamicResource DataGridCellFocusBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
         </Style>
     </ControlTheme>
 

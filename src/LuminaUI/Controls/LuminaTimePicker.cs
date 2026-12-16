@@ -362,19 +362,28 @@ public class LuminaTimePicker : TemplatedControl
 
     private void SyncControlsFromValue(TimeSpan? time)
     {
-        SyncTextBoxFromValue(time);
+        bool previousUpdating = _isUpdatingInternally;
+        _isUpdatingInternally = true;
+        try
+        {
+            SyncTextBoxFromValue(time);
 
-        if (time.HasValue)
-        {
-            if (_hoursList != null) _hoursList.SelectedIndex = time.Value.Hours;
-            if (_minutesList != null) _minutesList.SelectedIndex = time.Value.Minutes;
-            if (_secondsList != null) _secondsList.SelectedIndex = time.Value.Seconds;
+            if (time.HasValue)
+            {
+                if (_hoursList != null) _hoursList.SelectedIndex = time.Value.Hours;
+                if (_minutesList != null) _minutesList.SelectedIndex = time.Value.Minutes;
+                if (_secondsList != null) _secondsList.SelectedIndex = time.Value.Seconds;
+            }
+            else
+            {
+                if (_hoursList != null) _hoursList.SelectedIndex = -1;
+                if (_minutesList != null) _minutesList.SelectedIndex = -1;
+                if (_secondsList != null) _secondsList.SelectedIndex = -1;
+            }
         }
-        else
+        finally
         {
-            if (_hoursList != null) _hoursList.SelectedIndex = -1;
-            if (_minutesList != null) _minutesList.SelectedIndex = -1;
-            if (_secondsList != null) _secondsList.SelectedIndex = -1;
+            _isUpdatingInternally = previousUpdating;
         }
     }
 

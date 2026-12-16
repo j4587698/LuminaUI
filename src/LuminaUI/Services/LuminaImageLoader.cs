@@ -23,9 +23,23 @@ public sealed class LuminaImageLoader : ILuminaImageLoader
 
     public static LuminaImageLoader Shared { get; } = new LuminaImageLoader();
 
+    private ILuminaImageCache _cache;
+
     public HttpClient HttpClient { get; set; }
 
-    public ILuminaImageCache Cache { get; set; }
+    public ILuminaImageCache Cache
+    {
+        get => _cache;
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (!ReferenceEquals(_cache, value))
+            {
+                _cache = value;
+                DecodedCache.Clear();
+            }
+        }
+    }
 
     /// <summary>
     /// 当前使用的 LuminaUI 内置缓存。使用自定义 <see cref="ILuminaImageCache"/> 时为 null。
@@ -34,7 +48,7 @@ public sealed class LuminaImageLoader : ILuminaImageLoader
     public LuminaImageCache? BuiltInCache => Cache as LuminaImageCache;
 
     /// <summary>
-    /// 已解码位图的内存缓存。命中后直接复用，无需重新解码，是大列表滚动性能的关键。
+    /// 应用资源和内置网络缓存的已解码位图内存缓存。网络图片沿用字节缓存的原始有效期。
     /// </summary>
     public LuminaDecodedImageCache DecodedCache { get; } = new LuminaDecodedImageCache();
 
@@ -65,18 +79,18 @@ public sealed class LuminaImageLoader : ILuminaImageLoader
     public LuminaImageLoader(HttpClient? httpClient, ILuminaImageCache? cache = null)
     {
         HttpClient = httpClient ?? SharedHttpClient;
-        Cache = cache ?? new LuminaImageCache();
+        _cache = cache ?? new LuminaImageCache();
     }
 
     public IImage? TryGetCachedImage(object? source, LuminaImageLoadOptions options)
     {
-        if (!TryGetCacheableSource(source, out string sourceText))
+        if (!TryGetCacheableSource(source, out string sourceText) || !CanUseDecodedCache(sourceText, options))
         {
             return null;
         }
 
         string key = LuminaDecodedImageCache.BuildKey(sourceText, options.DecodePixelWidth, options.DecodePixelHeight);
-        return DecodedCache.TryGet(key, out IImage image) ? image : null;
+        return DecodedCache.TryGet(key, options.CacheDuration, out IImage image) ? image : null;
     }
 
     public async Task<IImage?> LoadAsync(object? source, LuminaImageLoadOptions options, CancellationToken cancellationToken)
@@ -106,34 +120,39 @@ public sealed class LuminaImageLoader : ILuminaImageLoader
         }
         sourceText = sourceText.Trim();
 
-        // 先查已解码位图缓存：命中则零解码直接返回（base64 较大时跳过该缓存，避免长 key）。
-        bool useDecodedCache = !sourceText.StartsWith("data:", StringComparison.OrdinalIgnoreCase);
+        bool useDecodedCache = CanUseDecodedCache(sourceText, options);
         string decodedKey = useDecodedCache
             ? LuminaDecodedImageCache.BuildKey(sourceText, options.DecodePixelWidth, options.DecodePixelHeight)
             : string.Empty;
-        if (useDecodedCache && DecodedCache.TryGet(decodedKey, out IImage cachedImage))
+        if (useDecodedCache && DecodedCache.TryGet(decodedKey, options.CacheDuration, out IImage cachedImage))
         {
             return cachedImage;
         }
 
         if (!useDecodedCache)
         {
-            return await DecodeBase64Async(sourceText, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+            return await LoadSourceTextAsync(sourceText, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
         }
 
         SemaphoreSlim decodedLoadLock = DecodedLoadLocks.GetLock(decodedKey);
         await decodedLoadLock.WaitAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
         try
         {
-            if (DecodedCache.TryGet(decodedKey, out cachedImage))
+            if (DecodedCache.TryGet(decodedKey, options.CacheDuration, out cachedImage))
             {
                 return cachedImage;
             }
 
-            IImage? decoded = await LoadSourceTextAsync(sourceText, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+            LuminaImageCache.Entry? webEntry = IsWebUri(sourceText)
+                ? await ReadWebBytesAsync(sourceText, options, cancellationToken).ConfigureAwait(false)
+                : null;
+            IImage? decoded = webEntry != null
+                ? await DecodeAsync(webEntry.Bytes, options, cancellationToken).ConfigureAwait(false)
+                : await LoadSourceTextAsync(sourceText, options, cancellationToken).ConfigureAwait(false);
             if (decoded != null)
             {
-                DecodedCache.Set(decodedKey, decoded);
+                DateTimeOffset created = webEntry?.CreatedAt ?? DateTimeOffset.UtcNow;
+                DecodedCache.Set(decodedKey, decoded, created, webEntry?.ExpiresAt ?? LuminaImageCache.AddExpiration(created, options.CacheDuration));
             }
 
             return decoded;
@@ -144,6 +163,15 @@ public sealed class LuminaImageLoader : ILuminaImageLoader
         }
     }
 
+    private bool CanUseDecodedCache(string source, LuminaImageLoadOptions options)
+    {
+        return options.CacheMode is LuminaImageCacheMode.Memory or LuminaImageCacheMode.MemoryAndDisk
+            && options.CacheDuration > TimeSpan.Zero
+            && (source.StartsWith("avares:", StringComparison.OrdinalIgnoreCase)
+                || source.StartsWith("resm:", StringComparison.OrdinalIgnoreCase)
+                || (IsWebUri(source) && BuiltInCache is { MemoryCapacityBytes: > 0 }));
+    }
+
     public void ClearMemoryCache()
     {
         Cache.Clear();
@@ -152,38 +180,52 @@ public sealed class LuminaImageLoader : ILuminaImageLoader
 
     private async Task<IImage?> LoadWebImageAsync(string url, LuminaImageLoadOptions options, CancellationToken cancellationToken)
     {
-        byte[] bytes = await ReadWebBytesAsync(url, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-        return await DecodeAsync(bytes, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+        LuminaImageCache.Entry entry = await ReadWebBytesAsync(url, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+        return await DecodeAsync(entry.Bytes, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
     }
 
-    private async Task<byte[]> ReadWebBytesAsync(string url, LuminaImageLoadOptions options, CancellationToken cancellationToken)
+    private async Task<LuminaImageCache.Entry> ReadWebBytesAsync(string url, LuminaImageLoadOptions options, CancellationToken cancellationToken)
     {
-        if (options.CacheMode == LuminaImageCacheMode.None)
+        ILuminaImageCache cache = Cache;
+        if (options.CacheMode == LuminaImageCacheMode.None || options.CacheDuration <= TimeSpan.Zero)
         {
-            return await HttpClient.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+            byte[] bytes = await HttpClient.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(false);
+            return new LuminaImageCache.Entry(url, bytes, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
         }
-        byte[]? cachedBytes = await Cache.GetAsync(url, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-        if (cachedBytes != null)
+        LuminaImageCache.Entry? cached = await ReadCacheEntryAsync(cache, url, options, cancellationToken).ConfigureAwait(false);
+        if (cached != null)
         {
-            return cachedBytes;
+            return cached;
         }
         SemaphoreSlim webLock = WebLoadLocks.GetLock(url);
         await webLock.WaitAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
         try
         {
-            byte[]? cachedBytesAfterWait = await Cache.GetAsync(url, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-            if (cachedBytesAfterWait != null)
+            cached = await ReadCacheEntryAsync(cache, url, options, cancellationToken).ConfigureAwait(false);
+            if (cached != null)
             {
-                return cachedBytesAfterWait;
+                return cached;
             }
             byte[] downloadedBytes = await HttpClient.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-            await Cache.SetAsync(url, downloadedBytes, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-            return downloadedBytes;
+            DateTimeOffset created = DateTimeOffset.UtcNow;
+            await cache.SetAsync(url, downloadedBytes, options, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+            return new LuminaImageCache.Entry(url, downloadedBytes, created, LuminaImageCache.AddExpiration(created, options.CacheDuration));
         }
         finally
         {
             webLock.Release();
         }
+    }
+
+    private static async Task<LuminaImageCache.Entry?> ReadCacheEntryAsync(
+        ILuminaImageCache cache, string url, LuminaImageLoadOptions options, CancellationToken cancellationToken)
+    {
+        if (cache is LuminaImageCache builtIn)
+            return await builtIn.GetEntryAsync(url, options, cancellationToken).ConfigureAwait(false);
+
+        byte[]? bytes = await cache.GetAsync(url, options, cancellationToken).ConfigureAwait(false);
+        DateTimeOffset created = DateTimeOffset.UtcNow;
+        return bytes == null ? null : new LuminaImageCache.Entry(url, bytes, created, LuminaImageCache.AddExpiration(created, options.CacheDuration));
     }
 
     private async Task<IImage?> LoadSourceTextAsync(string source, LuminaImageLoadOptions options, CancellationToken cancellationToken)

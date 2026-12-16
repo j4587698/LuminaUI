@@ -370,7 +370,7 @@ internal sealed class MarkdownDocumentRenderer
 
         return new LuminaImage
         {
-            Source = url,
+            Source = url.Trim(),
             Stretch = Stretch.Uniform,
             HorizontalAlignment = HorizontalAlignment.Left,
             Classes = { "md-image" },
@@ -424,6 +424,10 @@ internal sealed class MarkdownDocumentRenderer
             {
                 case LiteralInline literal:
                     Append(writer, literal.Content.ToString(), style);
+                    break;
+
+                case HtmlEntityInline entity:
+                    Append(writer, entity.Transcoded.ToString(), style);
                     break;
 
                 case EmphasisInline emphasis:
@@ -502,13 +506,13 @@ internal sealed class MarkdownDocumentRenderer
         emphasis.DelimiterChar switch
         {
             '~' when emphasis.DelimiterCount >= 2 => style with { Strike = true },
-            '~' => style,
-            _ => emphasis.DelimiterCount switch
+            '*' or '_' => emphasis.DelimiterCount switch
             {
                 1 => style with { Italic = true },
                 2 => style with { Bold = true },
                 _ => style with { Bold = true, Italic = true },
             },
+            _ => style,
         };
 
     private static void Append(InlineWriter writer, string? text, InlineStyle style)
@@ -590,6 +594,10 @@ internal sealed class MarkdownDocumentRenderer
             {
                 builder.Append(literal.Content.ToString());
             }
+            else if (inline is HtmlEntityInline entity)
+            {
+                builder.Append(entity.Transcoded.ToString());
+            }
             else if (inline is ContainerInline container)
             {
                 for (MarkdigInline? nested = container.FirstChild; nested is not null; nested = nested.NextSibling)
@@ -598,6 +606,10 @@ internal sealed class MarkdownDocumentRenderer
                     {
                         builder.Append(nestedLiteral.Content.ToString());
                     }
+                    else if (nested is HtmlEntityInline nestedEntity)
+                    {
+                        builder.Append(nestedEntity.Transcoded.ToString());
+                    }
                 }
             }
         }
@@ -605,9 +617,16 @@ internal sealed class MarkdownDocumentRenderer
         return builder.Length > 0 ? builder.ToString() : null;
     }
 
-    private static bool IsSupportedImageUrl(string url) =>
-        !url.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase)
-        && !url.StartsWith("data:", StringComparison.OrdinalIgnoreCase);
+    private static bool IsSupportedImageUrl(string url)
+    {
+        string trimmed = url.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri))
+        {
+            return false;
+        }
+
+        return uri.Scheme.ToLowerInvariant() is "http" or "https" or "avares";
+    }
 
     private static string GetBullet(int depth) => depth switch
     {
@@ -699,7 +718,7 @@ internal sealed class MarkdownDocumentRenderer
         public void AppendBreak()
         {
             Target.Inlines!.Add(new LineBreak());
-            Offset += 1;
+            Offset += Environment.NewLine.Length;
         }
 
         public void AddSpan(int start, int length, string url) =>

@@ -88,8 +88,6 @@ public class LuminaInputPanel : ContentControl
     {
         DetachInputPane();
         ResetBorderPadding();
-        _scrollViewer = null;
-        _rootBorder = null;
         _topLevel = null;
         _inputPane = null;
         _inputPaneState = InputPaneState.Closed;

@@ -228,12 +228,22 @@ public class LuminaBadge : ContentControl
         UpdateBadgePlacement();
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (_badgeContainer != null)
+        {
+            _badgeContainer.SizeChanged -= OnBadgeSizeChanged;
+            _badgeContainer.SizeChanged += OnBadgeSizeChanged;
+            UpdateBadgePlacement();
+        }
+    }
+
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         if (_badgeContainer != null)
         {
             _badgeContainer.SizeChanged -= OnBadgeSizeChanged;
-            _badgeContainer = null;
         }
         base.OnDetachedFromVisualTree(e);
     }

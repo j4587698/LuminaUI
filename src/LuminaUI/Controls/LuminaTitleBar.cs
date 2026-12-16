@@ -128,7 +128,7 @@ public class LuminaTitleBar : ContentControl
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
     {
         base.OnApplyTemplate(e);
-        DetachButtonHandlers();
+        DetachButtonHandlers(clearReferences: true);
         TrackDecorationButton(e.NameScope.FindRequired<Button>("PART_CloseButton"));
         TrackDecorationButton(e.NameScope.FindRequired<Button>("PART_FullScreenButton"));
         TrackDecorationButton(e.NameScope.FindRequired<Button>("PART_MaximizeButton"));
@@ -138,14 +138,21 @@ public class LuminaTitleBar : ContentControl
         AttachButtonHandlers();
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        AttachButtonHandlers();
+    }
+
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        DetachButtonHandlers();
+        DetachButtonHandlers(clearReferences: false);
         base.OnDetachedFromVisualTree(e);
     }
 
     private void AttachButtonHandlers()
     {
+        DetachButtonHandlers(clearReferences: false);
         foreach (Button button in _decorationButtons)
         {
             button.Click += OnDecorationButtonClick;
@@ -161,24 +168,27 @@ public class LuminaTitleBar : ContentControl
         }
     }
 
-    private void DetachButtonHandlers()
+    private void DetachButtonHandlers(bool clearReferences = true)
     {
         foreach (Button button in _decorationButtons)
         {
             button.Click -= OnDecorationButtonClick;
         }
-        _decorationButtons.Clear();
         if (_pinButton != null)
         {
             _pinButton.Click -= OnPinButtonClick;
         }
-        _pinButton = null;
         if (_dragArea != null)
         {
             _dragArea.PointerPressed -= OnDragAreaPointerPressed;
             _dragArea.DoubleTapped -= OnDragAreaDoubleTapped;
         }
-        _dragArea = null;
+        if (clearReferences)
+        {
+            _decorationButtons.Clear();
+            _pinButton = null;
+            _dragArea = null;
+        }
     }
 
     private void TrackDecorationButton(Button? button)

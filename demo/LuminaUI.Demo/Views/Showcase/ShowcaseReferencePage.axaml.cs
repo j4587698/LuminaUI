@@ -38,9 +38,9 @@ public partial class ShowcaseReferencePage : LuminaPage
             return;
         }
 
-        Header = page.Header;
-        ShellTitle = page.ShellTitle;
-        ShellSubtitle = page.ShellSubtitle;
+        this[!HeaderProperty] = page[!HeaderProperty];
+        this[!ShellTitleProperty] = page[!ShellTitleProperty];
+        this[!ShellSubtitleProperty] = page[!ShellSubtitleProperty];
         ShellActions = page.ShellActions;
         NavigationKey = page.NavigationKey;
         CloseShellMenuOnNavigate = page.CloseShellMenuOnNavigate;

@@ -244,6 +244,17 @@ public class LuminaMultiSelect : TemplatedControl
         UpdateSelectionState();
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        SubscribeToSelectedItems(SelectedItems);
+        SubscribeToItemsSource(ItemsSource);
+        RemoveHandler(Button.ClickEvent, OnOptionButtonClick);
+        AddHandler(Button.ClickEvent, OnOptionButtonClick, RoutingStrategies.Bubble);
+        RebuildOptions();
+        UpdateSelectionState();
+    }
+
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         SubscribeToSelectedItems(null);

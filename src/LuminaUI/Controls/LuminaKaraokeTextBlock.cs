@@ -146,12 +146,27 @@ public class LuminaKaraokeTextBlock : Control
             change.Property == StrokeBrushProperty ||
             change.Property == StrokeThicknessProperty)
         {
-            _unsung = null;
-            _sung = null;
+            DisposeTextLayouts();
             _textGeometry = null;
             _builtWidth = double.NaN;
             InvalidateMeasure();
         }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromVisualTree(e);
+        DisposeTextLayouts();
+        _textGeometry = null;
+        _builtWidth = double.NaN;
+    }
+
+    private void DisposeTextLayouts()
+    {
+        _unsung?.Dispose();
+        _unsung = null;
+        _sung?.Dispose();
+        _sung = null;
     }
 
     protected override Size MeasureOverride(Size availableSize)
@@ -206,12 +221,11 @@ public class LuminaKaraokeTextBlock : Control
 
     private void BuildText(double maxWidth)
     {
+        DisposeTextLayouts();
         var words = Words;
         if (words is null || words.Count == 0)
         {
             _text = string.Empty;
-            _unsung = null;
-            _sung = null;
             _textGeometry = null;
             return;
         }

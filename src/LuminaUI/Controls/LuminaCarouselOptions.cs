@@ -145,7 +145,10 @@ public class LuminaCarouselOptions : AvaloniaObject
         carousel.PointerEntered += OnCarouselPointerEntered;
         carousel.PointerExited += OnCarouselPointerExited;
         UpdateAutoPlayInterval(carousel);
-        state.Timer.Start();
+        if (carousel.IsAttachedToVisualTree())
+        {
+            state.Timer.Start();
+        }
     }
 
     private static void DetachAutoPlay(Carousel carousel)

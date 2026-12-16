@@ -18,8 +18,8 @@ public partial class SettingsPageViewModel : ObservableObject
         SyncThemeModeControls();
         SyncAccentControls();
         SyncLanguageControls(resetStatus: true);
-        LuminaLocalization.LanguageChanged += OnLanguageChanged;
-        LuminaThemeManager.ThemeModeChanged += OnThemeModeChanged;
+        DemoWeakEvents.SubscribeLanguageChanged(this, vm => vm.OnLanguageChanged(null, EventArgs.Empty));
+        DemoWeakEvents.SubscribeThemeModeChanged(this, vm => vm.OnThemeModeChanged(null, EventArgs.Empty));
     }
 
     [ObservableProperty]

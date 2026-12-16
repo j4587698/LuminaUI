@@ -13,7 +13,14 @@ public static class LuminaThemeManager
 
     public static Color CurrentAccentColor { get; private set; } = Color.Parse("#2563EB");
     public static LuminaThemeMode CurrentThemeMode { get; private set; } = LuminaThemeMode.System;
-    public static bool IsDarkThemeActive => Application.Current != null && IsDarkTheme(Application.Current);
+    public static bool IsDarkThemeActive
+    {
+        get
+        {
+            var app = ResolveApplication();
+            return app != null && IsDarkTheme(app);
+        }
+    }
 
     public static IReadOnlyList<LuminaThemeAccentPreset> AccentPresets { get; } =
     [
@@ -47,12 +54,13 @@ public static class LuminaThemeManager
 
     public static void ToggleThemeVariant()
     {
-        if (Application.Current == null)
+        var app = ResolveApplication();
+        if (app == null)
         {
             return;
         }
 
-        SetThemeMode(IsDarkTheme(Application.Current)
+        SetThemeMode(IsDarkTheme(app)
             ? LuminaThemeMode.Light
             : LuminaThemeMode.Dark);
     }
@@ -86,20 +94,27 @@ public static class LuminaThemeManager
 
     private static void OnActualThemeVariantChanged(object? sender, EventArgs e)
     {
+        Refresh();
         if (CurrentThemeMode == LuminaThemeMode.System)
         {
-            Refresh();
+            ThemeModeChanged?.Invoke(null, EventArgs.Empty);
         }
+    }
+
+    private static Application? ResolveApplication()
+    {
+        return _subscribedApplication ?? Application.Current;
     }
 
     private static void ApplyRequestedThemeVariant()
     {
-        if (Application.Current == null)
+        var app = ResolveApplication();
+        if (app == null)
         {
             return;
         }
 
-        Application.Current.RequestedThemeVariant = CurrentThemeMode switch
+        app.RequestedThemeVariant = CurrentThemeMode switch
         {
             LuminaThemeMode.Light => ThemeVariant.Light,
             LuminaThemeMode.Dark => ThemeVariant.Dark,
@@ -109,14 +124,40 @@ public static class LuminaThemeManager
 
     public static void Refresh()
     {
-        if (Application.Current == null)
+        var app = ResolveApplication();
+        if (app == null)
         {
             return;
         }
 
-        var isDark = IsDarkTheme(Application.Current);
-        var palette = CreateAccentPalette(CurrentAccentColor, isDark);
-        ApplyPalette(Application.Current.Resources, palette);
+        var lightPalette = CreateAccentPalette(CurrentAccentColor, isDark: false);
+        var darkPalette = CreateAccentPalette(CurrentAccentColor, isDark: true);
+        var lightResources = GetOrCreateThemeDictionary(app.Resources, ThemeVariant.Light);
+        var darkResources = GetOrCreateThemeDictionary(app.Resources, ThemeVariant.Dark);
+        var defaultResources = GetOrCreateThemeDictionary(app.Resources, ThemeVariant.Default);
+        ApplyPalette(lightResources, lightPalette);
+        ApplyPalette(darkResources, darkPalette);
+        ApplyPalette(defaultResources, IsDarkTheme(app) ? darkPalette : lightPalette);
+    }
+
+    private static IResourceDictionary GetOrCreateThemeDictionary(IResourceDictionary root, ThemeVariant variant)
+    {
+        if (root.ThemeDictionaries.TryGetValue(variant, out var existing))
+        {
+            if (existing is IResourceDictionary dict)
+            {
+                return dict;
+            }
+
+            var wrapper = new ResourceDictionary();
+            wrapper.MergedDictionaries.Add(existing);
+            root.ThemeDictionaries[variant] = wrapper;
+            return wrapper;
+        }
+
+        var created = new ResourceDictionary();
+        root.ThemeDictionaries[variant] = created;
+        return created;
     }
 
     public static string ToHex(Color color)

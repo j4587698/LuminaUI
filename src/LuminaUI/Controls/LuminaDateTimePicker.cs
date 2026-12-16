@@ -339,6 +339,7 @@ public class LuminaDateTimePicker : TemplatedControl
     {
         if (_isUpdatingInternally) return;
 
+        var hadValue = SelectedDateTime.HasValue;
         var baseDate = SelectedDateTime?.Date ?? DateTime.Today;
         int h = _hoursList?.SelectedIndex >= 0 ? _hoursList.SelectedIndex : DateTime.Now.Hour;
         int m = _minutesList?.SelectedIndex >= 0 ? _minutesList.SelectedIndex : DateTime.Now.Minute;
@@ -348,7 +349,7 @@ public class LuminaDateTimePicker : TemplatedControl
         try
         {
             SelectedDateTime = baseDate.Add(new TimeSpan(h, m, s));
-            if (_calendar != null && !SelectedDateTime.HasValue)
+            if (_calendar != null && !hadValue)
             {
                 _calendar.RangeStart = baseDate;
                 _calendar.RangeEnd = baseDate;
@@ -433,30 +434,39 @@ public class LuminaDateTimePicker : TemplatedControl
 
     private void SyncControlsFromValue(DateTime? dt)
     {
-        SyncTextBoxFromValue(dt);
-
-        if (_calendar != null)
+        bool previousUpdating = _isUpdatingInternally;
+        _isUpdatingInternally = true;
+        try
         {
-            _calendar.RangeStart = dt?.Date;
-            _calendar.RangeEnd = dt?.Date;
+            SyncTextBoxFromValue(dt);
+
+            if (_calendar != null)
+            {
+                _calendar.RangeStart = dt?.Date;
+                _calendar.RangeEnd = dt?.Date;
+                if (dt.HasValue)
+                {
+                    _calendar.DisplayMonth = dt.Value.Date;
+                }
+                _calendar.RefreshSelection();
+            }
+
             if (dt.HasValue)
             {
-                _calendar.DisplayMonth = dt.Value.Date;
+                if (_hoursList != null) _hoursList.SelectedIndex = dt.Value.Hour;
+                if (_minutesList != null) _minutesList.SelectedIndex = dt.Value.Minute;
+                if (_secondsList != null) _secondsList.SelectedIndex = dt.Value.Second;
             }
-            _calendar.RefreshSelection();
+            else
+            {
+                if (_hoursList != null) _hoursList.SelectedIndex = -1;
+                if (_minutesList != null) _minutesList.SelectedIndex = -1;
+                if (_secondsList != null) _secondsList.SelectedIndex = -1;
+            }
         }
-
-        if (dt.HasValue)
+        finally
         {
-            if (_hoursList != null) _hoursList.SelectedIndex = dt.Value.Hour;
-            if (_minutesList != null) _minutesList.SelectedIndex = dt.Value.Minute;
-            if (_secondsList != null) _secondsList.SelectedIndex = dt.Value.Second;
-        }
-        else
-        {
-            if (_hoursList != null) _hoursList.SelectedIndex = -1;
-            if (_minutesList != null) _minutesList.SelectedIndex = -1;
-            if (_secondsList != null) _secondsList.SelectedIndex = -1;
+            _isUpdatingInternally = previousUpdating;
         }
     }
 

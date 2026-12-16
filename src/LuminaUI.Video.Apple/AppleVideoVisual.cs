@@ -353,14 +353,16 @@ internal sealed class AppleVideoVisual : Control
 
         private sealed class MetalCleanupControl : Control
         {
+            private readonly GpuResourceBundle ownedBundle;
             private readonly Action<MetalCleanupControl> onFinished;
             private int started;
             private int finishPosted;
 
             public bool HasStarted => Volatile.Read(ref started) != 0;
 
-            public MetalCleanupControl(Action<MetalCleanupControl> onFinished)
+            public MetalCleanupControl(GpuResourceBundle ownedBundle, Action<MetalCleanupControl> onFinished)
             {
+                this.ownedBundle = ownedBundle;
                 this.onFinished = onFinished;
                 IsHitTestVisible = false;
                 Focusable = false;
@@ -372,7 +374,7 @@ internal sealed class AppleVideoVisual : Control
             {
                 base.OnDetachedFromVisualTree(e);
                 if (!HasStarted)
-                    DrainPendingCleanupsFallback();
+                    DrainOwnedCleanupFallback(ownedBundle);
             }
 
             public override void Render(DrawingContext context)
@@ -380,6 +382,7 @@ internal sealed class AppleVideoVisual : Control
                 if (HasStarted) return;
                 context.Custom(new MetalCleanupDrawOperation(
                     new Rect(0, 0, 1, 1),
+                    ownedBundle,
                     () => Interlocked.Exchange(ref started, 1),
                     () =>
                     {
@@ -388,7 +391,7 @@ internal sealed class AppleVideoVisual : Control
                     }));
             }
 
-            private sealed class MetalCleanupDrawOperation(Rect bounds, Action markStarted, Action onRendered) : ICustomDrawOperation
+            private sealed class MetalCleanupDrawOperation(Rect bounds, GpuResourceBundle ownedBundle, Action markStarted, Action onRendered) : ICustomDrawOperation
             {
                 public Rect Bounds { get; } = bounds;
                 public bool Equals(ICustomDrawOperation? other) => false;
@@ -408,13 +411,13 @@ internal sealed class AppleVideoVisual : Control
                         }
                         else
                         {
-                            DrainPendingCleanupsFallback();
+                            DrainOwnedCleanupFallback(ownedBundle);
                         }
                     }
                     catch (Exception ex)
                     {
                         Trace.TraceError("Apple Metal deferred render-thread cleanup failed: {0}", ex);
-                        DrainPendingCleanupsFallback();
+                        DrainOwnedCleanupFallback(ownedBundle);
                     }
                     finally
                     {
@@ -425,7 +428,7 @@ internal sealed class AppleVideoVisual : Control
         }
 
         private static readonly Lock PendingCleanupSync = new();
-        private static readonly Queue<GpuResourceBundle> PendingCleanups = new();
+        private static readonly List<GpuResourceBundle> PendingCleanups = new();
 
         private readonly object handoffSync = new();
         private readonly object gpuSync = new();
@@ -466,7 +469,7 @@ internal sealed class AppleVideoVisual : Control
             CVPixelBuffer? superseded = null;
             lock (handoffSync)
             {
-                if (disposed || fallbackTriggered)
+                if (disposed || detached || fallbackTriggered)
                 {
                     superseded = pixelBuffer;
                 }
@@ -715,8 +718,7 @@ internal sealed class AppleVideoVisual : Control
                         IntPtr.Zero, textureCache, pixelBuffer.Handle, IntPtr.Zero,
                         MtlPixelFormatRG8Unorm, (nuint)uvW, (nuint)uvH, 1, out cvTexUv) != 0 || cvTexUv == IntPtr.Zero)
                 {
-                    CFRelease(cvTexY);
-                    pixelBuffer.Dispose();
+                    ReleaseLocals();
                     TriggerNv12Fallback();
                     return null;
                 }
@@ -725,9 +727,7 @@ internal sealed class AppleVideoVisual : Control
                 var mtlTexUv = CVMetalTextureGetTexture(cvTexUv);
                 if (mtlTexY == IntPtr.Zero || mtlTexUv == IntPtr.Zero)
                 {
-                    CFRelease(cvTexY);
-                    CFRelease(cvTexUv);
-                    pixelBuffer.Dispose();
+                    ReleaseLocals();
                     TriggerNv12Fallback();
                     return null;
                 }
@@ -777,25 +777,22 @@ internal sealed class AppleVideoVisual : Control
 
                 if (imgY is null || imgUv is null)
                 {
-                    imgY?.Dispose();
-                    imgUv?.Dispose();
-                    backendY.Dispose();
-                    backendUv.Dispose();
-                    CFRelease(cvTexY);
-                    CFRelease(cvTexUv);
-                    pixelBuffer.Dispose();
+                    ReleaseLocals();
                     TriggerNv12Fallback();
                     return null;
                 }
 
-                if (cachedColorMatrix is null || cachedColorHeight != yH)
-                {
-                    cachedColorMatrix = ResolveColorMatrixMode(pixelBuffer, yH);
-                    cachedColorHeight = yH;
-                }
+                cachedColorMatrix = ResolveColorMatrixMode(pixelBuffer, yH);
+                cachedColorHeight = yH;
 
                 shaderY = imgY.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, LinearSampling);
                 shaderCbCr = imgUv.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, LinearSampling);
+                if (shaderY is null || shaderCbCr is null)
+                {
+                    ReleaseLocals();
+                    TriggerNv12Fallback();
+                    return null;
+                }
                 using var children = new SKRuntimeEffectChildren(effect)
                 {
                     ["texY"] = shaderY,
@@ -811,15 +808,7 @@ internal sealed class AppleVideoVisual : Control
                 yuvShader = effect.ToShader(nv12Uniforms, children);
                 if (yuvShader is null)
                 {
-                    shaderY.Dispose();
-                    shaderCbCr.Dispose();
-                    imgY.Dispose();
-                    imgUv.Dispose();
-                    backendY.Dispose();
-                    backendUv.Dispose();
-                    CFRelease(cvTexY);
-                    CFRelease(cvTexUv);
-                    pixelBuffer.Dispose();
+                    ReleaseLocals();
                     TriggerNv12Fallback();
                     return null;
                 }
@@ -845,18 +834,23 @@ internal sealed class AppleVideoVisual : Control
             }
             catch
             {
-                yuvShader?.Dispose();
-                shaderY?.Dispose();
-                shaderCbCr?.Dispose();
-                imgY?.Dispose();
-                imgUv?.Dispose();
-                backendY?.Dispose();
-                backendUv?.Dispose();
-                if (cvTexY != IntPtr.Zero) CFRelease(cvTexY);
-                if (cvTexUv != IntPtr.Zero) CFRelease(cvTexUv);
-                pixelBuffer.Dispose();
+                ReleaseLocals();
                 TriggerNv12Fallback();
                 return null;
+            }
+
+            void ReleaseLocals()
+            {
+                yuvShader?.Dispose(); yuvShader = null;
+                shaderY?.Dispose(); shaderY = null;
+                shaderCbCr?.Dispose(); shaderCbCr = null;
+                imgY?.Dispose(); imgY = null;
+                imgUv?.Dispose(); imgUv = null;
+                backendY?.Dispose(); backendY = null;
+                backendUv?.Dispose(); backendUv = null;
+                if (cvTexY != IntPtr.Zero) { CFRelease(cvTexY); cvTexY = IntPtr.Zero; }
+                if (cvTexUv != IntPtr.Zero) { CFRelease(cvTexUv); cvTexUv = IntPtr.Zero; }
+                if (pixelBuffer is not null) { pixelBuffer.Dispose(); pixelBuffer = null!; }
             }
         }
 
@@ -877,7 +871,7 @@ internal sealed class AppleVideoVisual : Control
                         IntPtr.Zero, textureCache, pixelBuffer.Handle, IntPtr.Zero,
                         MtlPixelFormatBGRA8Unorm, (nuint)width, (nuint)height, 0, out cvTex) != 0 || cvTex == IntPtr.Zero)
                 {
-                    pixelBuffer.Dispose();
+                    ReleaseLocals();
                     TriggerFallbackLocked(grContext, "CoreVideo could not create a BGRA Metal texture from pixel buffer.");
                     return null;
                 }
@@ -885,8 +879,7 @@ internal sealed class AppleVideoVisual : Control
                 var mtlTex = CVMetalTextureGetTexture(cvTex);
                 if (mtlTex == IntPtr.Zero)
                 {
-                    CFRelease(cvTex);
-                    pixelBuffer.Dispose();
+                    ReleaseLocals();
                     TriggerFallbackLocked(grContext, "CoreVideo returned a null Metal texture.");
                     return null;
                 }
@@ -895,9 +888,7 @@ internal sealed class AppleVideoVisual : Control
                 image = SKImage.FromTexture(grContext, backendTex, GRSurfaceOrigin.TopLeft, SKColorType.Bgra8888, SKAlphaType.Opaque);
                 if (image is null)
                 {
-                    backendTex.Dispose();
-                    CFRelease(cvTex);
-                    pixelBuffer.Dispose();
+                    ReleaseLocals();
                     TriggerFallbackLocked(grContext, "Skia could not wrap the Metal BGRA texture.");
                     return null;
                 }
@@ -917,12 +908,17 @@ internal sealed class AppleVideoVisual : Control
             }
             catch (Exception ex)
             {
-                image?.Dispose();
-                backendTex?.Dispose();
-                if (cvTex != IntPtr.Zero) CFRelease(cvTex);
-                pixelBuffer.Dispose();
+                ReleaseLocals();
                 TriggerFallbackLocked(grContext, ex.Message);
                 return null;
+            }
+
+            void ReleaseLocals()
+            {
+                image?.Dispose(); image = null;
+                backendTex?.Dispose(); backendTex = null;
+                if (cvTex != IntPtr.Zero) { CFRelease(cvTex); cvTex = IntPtr.Zero; }
+                if (pixelBuffer is not null) { pixelBuffer.Dispose(); pixelBuffer = null!; }
             }
         }
 
@@ -1050,9 +1046,8 @@ internal sealed class AppleVideoVisual : Control
             {
                 if (PendingCleanups.Count == 0)
                     return;
-                batch = new List<GpuResourceBundle>(PendingCleanups.Count);
-                while (PendingCleanups.Count > 0)
-                    batch.Add(PendingCleanups.Dequeue());
+                batch = new List<GpuResourceBundle>(PendingCleanups);
+                PendingCleanups.Clear();
             }
 
             try
@@ -1068,30 +1063,26 @@ internal sealed class AppleVideoVisual : Control
                 bundle.DisposeSafely();
         }
 
-        private static void DrainPendingCleanupsFallback()
+        private static void DrainOwnedCleanupFallback(GpuResourceBundle ownedBundle)
         {
-            List<GpuResourceBundle>? batch = null;
+            bool removed;
             lock (PendingCleanupSync)
             {
-                if (PendingCleanups.Count == 0)
-                    return;
-                batch = new List<GpuResourceBundle>(PendingCleanups.Count);
-                while (PendingCleanups.Count > 0)
-                    batch.Add(PendingCleanups.Dequeue());
+                removed = PendingCleanups.Remove(ownedBundle);
             }
 
-            foreach (var bundle in batch)
-                bundle.DisposeSafely();
+            if (removed)
+                ownedBundle.DisposeSafely();
         }
 
-        private static void ScheduleRenderThreadCleanup(TopLevel? topLevel)
+        private static void ScheduleRenderThreadCleanup(TopLevel? topLevel, GpuResourceBundle bundle)
         {
             void AttachProbe()
             {
                 if (topLevel is not null && OverlayLayer.GetOverlayLayer(topLevel) is { } overlay)
                 {
                     MetalCleanupControl? probe = null;
-                    probe = new MetalCleanupControl(control =>
+                    probe = new MetalCleanupControl(bundle, control =>
                     {
                         Dispatcher.UIThread.Post(() =>
                         {
@@ -1103,8 +1094,8 @@ internal sealed class AppleVideoVisual : Control
                     return;
                 }
 
-                // No active TopLevel/OverlayLayer remains (e.g., window closing); release queued resources on background turn.
-                Dispatcher.UIThread.Post(DrainPendingCleanupsFallback, DispatcherPriority.Background);
+                // No active TopLevel/OverlayLayer remains (e.g., window closing); release only this visual's bundle.
+                Dispatcher.UIThread.Post(() => DrainOwnedCleanupFallback(bundle), DispatcherPriority.Background);
             }
 
             if (Dispatcher.UIThread.CheckAccess())
@@ -1115,10 +1106,10 @@ internal sealed class AppleVideoVisual : Control
 
         public void ReleaseForDetach(TopLevel? topLevel)
         {
-            detached = true;
             CVPixelBuffer? dropped;
             lock (handoffSync)
             {
+                detached = true;
                 dropped = pendingBuffer;
                 pendingBuffer = null;
             }
@@ -1135,9 +1126,9 @@ internal sealed class AppleVideoVisual : Control
 
             lock (PendingCleanupSync)
             {
-                PendingCleanups.Enqueue(bundle);
+                PendingCleanups.Add(bundle);
             }
-            ScheduleRenderThreadCleanup(topLevel);
+            ScheduleRenderThreadCleanup(topLevel, bundle);
         }
 
         public void Dispose(TopLevel? topLevel)

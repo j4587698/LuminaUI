@@ -157,7 +157,7 @@ public class LuminaPieChart : Control
         }
 
         double total = SumValues(slices);
-        if (total <= 0.0)
+        if (total <= 0.0 || !double.IsFinite(total))
         {
             _legendHeight = 0.0;
             return;
@@ -408,7 +408,7 @@ public class LuminaPieChart : Control
         }
 
         double total = SumValues(slices);
-        if (total <= 0.0)
+        if (total <= 0.0 || !double.IsFinite(total))
         {
             return -1;
         }

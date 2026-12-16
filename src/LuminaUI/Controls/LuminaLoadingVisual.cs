@@ -199,7 +199,9 @@ public class LuminaLoadingVisual : Control
         double pingPong = (cycle < 0.5) ? (cycle * 2.0) : (2.0 - cycle * 2.0);
         double progress = EaseInOut(pingPong);
         double pulse = (Math.Sin(_animationSeconds * Math.PI * 2.0 * 0.78) + 1.0) / 2.0;
-        double thumbWidth = Math.Clamp(width * (0.28 + pulse * 0.16), 24.0, width * 0.56);
+        double maxThumbWidth = Math.Max(0.0, width * 0.56);
+        double minThumbWidth = Math.Min(24.0, maxThumbWidth);
+        double thumbWidth = Math.Clamp(width * (0.28 + pulse * 0.16), minThumbWidth, maxThumbWidth);
         double x = (width - thumbWidth) * progress;
         Rect thumb = new Rect(x, (height - trackHeight * 1.5) / 2.0, thumbWidth, trackHeight * 1.5);
         context.DrawRectangle(brush, null, thumb, trackHeight * 0.75, trackHeight * 0.75);

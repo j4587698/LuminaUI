@@ -25,6 +25,7 @@ public class LuminaRadarChart : Control
     private (int Series, int Point)? _hover;
     private bool _isAttached;
     private INotifyCollectionChanged? _seriesSubscription;
+    private INotifyCollectionChanged? _categoriesSubscription;
     private HashSet<LuminaRadarSeries> _seriesSubscriptions = new();
     private HashSet<INotifyCollectionChanged> _valuesSubscriptions = new();
     private readonly List<(FormattedText Text, IBrush Color)> _legendItems = new();
@@ -282,7 +283,7 @@ public class LuminaRadarChart : Control
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        if (change.Property == SeriesProperty)
+        if (change.Property == SeriesProperty || change.Property == CategoriesProperty)
         {
             _hover = null;
             UpdateSubscriptions();
@@ -379,6 +380,16 @@ public class LuminaRadarChart : Control
     /// </summary>
     private void UpdateSubscriptions()
     {
+        if (_categoriesSubscription != null)
+        {
+            _categoriesSubscription.CollectionChanged -= OnValuesChanged;
+            _categoriesSubscription = null;
+        }
+        if (_isAttached && Categories is INotifyCollectionChanged categories)
+        {
+            _categoriesSubscription = categories;
+            categories.CollectionChanged += OnValuesChanged;
+        }
         if (_seriesSubscription != null)
         {
             _seriesSubscription.CollectionChanged -= OnSeriesCollectionChanged;
@@ -576,7 +587,7 @@ public class LuminaRadarChart : Control
 
         LuminaRadarSeries? item = series[hover.Series];
         IList<double>? values = item?.Values;
-        if (item == null || values == null)
+        if (item == null || values == null || values.Count == 0)
         {
             return;
         }
@@ -665,7 +676,7 @@ public class LuminaRadarChart : Control
         for (int s = 0; s < series.Count; s++)
         {
             IList<double>? values = series[s]?.Values;
-            if (values == null)
+            if (values == null || values.Count == 0)
             {
                 continue;
             }

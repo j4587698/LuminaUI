@@ -67,9 +67,6 @@ internal sealed class LuminaOverlayInputPaneAvoidance
 
         _topLevel = null;
         _inputPane = null;
-        _dialogContainer = null;
-        _bottomSheetContainer = null;
-        _drawerContainer = null;
         _inputPaneState = InputPaneState.Closed;
         _occludedRect = default;
     }

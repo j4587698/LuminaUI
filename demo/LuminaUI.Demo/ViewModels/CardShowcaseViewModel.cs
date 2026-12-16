@@ -16,7 +16,7 @@ public partial class CardShowcaseViewModel : ObservableObject
     {
         WindowGlassStatusText = LuminaLocalization.Get("Sandbox.Text.0220");
         CardGlassStatusText = LuminaLocalization.Get("Sandbox.Text.0015");
-        LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        DemoWeakEvents.SubscribeLanguageChanged(this, vm => vm.OnLanguageChanged(null, EventArgs.Empty));
     }
 
     [ObservableProperty]

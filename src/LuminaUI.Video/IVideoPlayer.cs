@@ -32,6 +32,8 @@ public interface IVideoPlayer : INotifyPropertyChanged, IDisposable
     Bitmap? Frame { get; }
     string? RenderingMode => null;
     bool CanPause => true;
+    /// <summary>Whether Opening represents active playback that may be paused.</summary>
+    bool CanPauseWhileOpening => false;
     bool CanSeek => true;
     event EventHandler? FrameChanged;
     event EventHandler? Opened;

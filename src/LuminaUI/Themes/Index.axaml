@@ -27,6 +27,9 @@
         <ResourceInclude Source="avares://LuminaUI/Themes/Carousel.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/Breadcrumb.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/DataDisplay.axaml" />
+        <ResourceInclude Source="avares://LuminaUI/Themes/Timeline.axaml" />
+        <ResourceInclude Source="avares://LuminaUI/Themes/Steps.axaml" />
+        <ResourceInclude Source="avares://LuminaUI/Themes/Empty.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/Inputs.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/Calendar.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/Selection.axaml" />
@@ -34,6 +37,7 @@
         <ResourceInclude Source="avares://LuminaUI/Themes/NativeControls.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/InteractionPatterns.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/CompositeControls.axaml" />
+        <ResourceInclude Source="avares://LuminaUI/Themes/PopConfirm.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/SystemOverlays.axaml" />
         <ResourceInclude Source="avares://LuminaUI/Themes/Overlays.axaml" />
     </ResourceDictionary.MergedDictionaries>

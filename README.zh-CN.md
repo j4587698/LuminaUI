@@ -109,6 +109,20 @@ NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、�
 
 仅在不使用 `LuminaShell`、但仍需要全局覆盖层或平台安全区处理时，才直接使用 `LuminaOverlayHost`。
 
+`LuminaCascader.ChildrenLoadFailed` 在异步加载子节点失败时提供节点和异常信息，节点可再次尝试加载。`LuminaImage` 遵循配置的缓存模式和有效期；应用资源和使用内置网络内存缓存的图片支持解码结果复用，网络图片保留字节缓存的原始创建时间和有效期。本地文件重新读取；自定义字节缓存因未提供过期元数据，每次加载仍会查询。
+
+### 本地化资源
+
+注册自定义 `ResourceManager` 时，可指定其中性资源语言，使缺失翻译优先使用 `LuminaLocalization.FallbackCulture`：
+
+```csharp
+LuminaLocalization.RegisterResourceManager(resourceManager, CultureInfo.GetCultureInfo("fr"), priority: 100);
+```
+
+不指定中性语言的原有重载保留资源管理器自身的回退行为，可能在配置的回退语言之前返回中性资源。
+
+语言变更事件和可观察字符串的更新在 Avalonia UI 线程执行。后台线程调用会立即更新资源查询结果，并排队发送 UI 通知。显式指定的中性语言仅匹配自身及其派生区域，例如 `zh-CN` 不会匹配 `zh-TW`。
+
 ### 系统返回处理
 
 `LuminaShell` 会按“模态覆盖层、普通控件返回项、菜单、页面导航栈”的顺序处理系统返回。普通浮层无需改造成 `Page`，可以直接注册现有的关闭命令：

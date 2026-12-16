@@ -7,6 +7,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace LuminaUI.Video.Android;
 
@@ -27,9 +28,10 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private TimeSpan position;
     private TimeSpan? duration;
     private double buffering, volume = 1, playbackRate = 1.0;
-    private bool muted, isLooping, disposed, opened, stopped, ended;
+    private bool muted, isLooping, disposed, opened, stopped, ended, pauseRequested;
     private string renderingMode = "OpenGL ES (initializing)";
     private DateTimeOffset surfaceDeadline;
+    private bool surfaceTimeoutArmed;
     private Exception? surfaceError;
 
     public AndroidVideoPlayer()
@@ -58,15 +60,19 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         {
             Verify();
             if (Equals(source, value) && state != VideoPlaybackState.Failed) return;
+            player.PlayWhenReady = false;
             player.Stop();
             player.ClearMediaItems();
             visualGate.CurrentVisual?.ClearFrame();
             source = value;
-            opened = stopped = ended = false;
+            opened = stopped = ended = pauseRequested = false;
             SetPosition(TimeSpan.Zero);
             SetDuration(null);
             SetBuffering(0);
             Notify();
+            Notify(nameof(CanPause));
+            Notify(nameof(CanPauseWhileOpening));
+            Notify(nameof(CanSeek));
             if (value is null)
             {
                 SetState(VideoPlaybackState.Empty);
@@ -84,7 +90,10 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
                 var uri = global::Android.Net.Uri.Parse(value.AbsoluteUri)
                     ?? throw new ArgumentException("Invalid video URI.");
                 if (renderingMode == "OpenGL ES (initializing)")
-                    surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+                {
+                    surfaceTimeoutArmed = false;
+                    ArmSurfaceDeadlineIfRenderable();
+                }
                 player.SetMediaItem(MediaItem.FromUri(uri));
                 SetState(VideoPlaybackState.Opening);
                 player.Prepare();
@@ -100,6 +109,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     public double BufferingProgress => buffering;
     public Bitmap? Frame => null;
     public bool CanPause => source is not null && state != VideoPlaybackState.Failed;
+    public bool CanPauseWhileOpening => player.PlayWhenReady;
     public bool CanSeek => source is not null && state != VideoPlaybackState.Failed && player.IsCurrentMediaItemSeekable;
     public string RenderingMode => renderingMode;
     public double Volume
@@ -163,15 +173,21 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
             ended = false;
         }
         stopped = false;
+        pauseRequested = false;
         player.Play();
+        SyncPlayerState();
+        Notify(nameof(CanPauseWhileOpening));
         UpdateTimerState();
     }
 
     public void Pause()
     {
         VerifySource();
-        player.Pause();
         stopped = false;
+        pauseRequested = true;
+        player.Pause();
+        SyncPlayerState();
+        Notify(nameof(CanPauseWhileOpening));
         UpdateTimerState();
     }
 
@@ -182,9 +198,11 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         player.Pause();
         player.SeekTo(0);
         stopped = true;
+        pauseRequested = true;
         ended = false;
         SetPosition(TimeSpan.Zero);
         SetState(VideoPlaybackState.Stopped);
+        Notify(nameof(CanPauseWhileOpening));
         UpdateTimerState();
     }
 
@@ -230,12 +248,41 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
 
     private void ResetSurfaceInitializationState()
     {
-        surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        surfaceError = null;
+        surfaceTimeoutArmed = false;
         if (renderingMode != "OpenGL ES (initializing)")
         {
             renderingMode = "OpenGL ES (initializing)";
             Notify(nameof(RenderingMode));
         }
+        ArmSurfaceDeadlineIfRenderable();
+    }
+
+    private static bool IsVisualRenderable(AndroidVideoVisual visual) =>
+        visual.IsAttachedToVisualTree() && visual.IsEffectivelyVisible && visual.Bounds.Width > 0 && visual.Bounds.Height > 0;
+
+    private void ArmSurfaceDeadlineIfRenderable()
+    {
+        if (visualGate.CurrentVisual is { } currentVisual && IsVisualRenderable(currentVisual))
+        {
+            if (!surfaceTimeoutArmed)
+            {
+                surfaceDeadline = DateTimeOffset.UtcNow.AddSeconds(15);
+                surfaceTimeoutArmed = true;
+            }
+        }
+        else
+        {
+            surfaceTimeoutArmed = false;
+        }
+    }
+
+    internal void NotifyVisualAttachmentChanged(AndroidVideoVisual sender, int senderVisualGeneration)
+    {
+        if (disposed || !visualGate.IsCurrent(sender, senderVisualGeneration)) return;
+        if (renderingMode == "OpenGL ES (initializing)")
+            ArmSurfaceDeadlineIfRenderable();
+        UpdateTimerState();
     }
 
     internal void SetSurface(AndroidVideoVisual sender, int senderVisualGeneration, Surface? surface, string? mode = null)
@@ -245,6 +292,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         if (surface is not null)
         {
             surfaceError = null;
+            surfaceTimeoutArmed = false;
             renderingMode = mode ?? "GPU (OpenGL ES SurfaceTexture)";
             Notify(nameof(RenderingMode));
         }
@@ -282,7 +330,7 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         switch (player.PlaybackState)
         {
             case ExoStateBuffering:
-                SetState(VideoPlaybackState.Opening);
+                SetState(stopped ? VideoPlaybackState.Stopped : pauseRequested ? VideoPlaybackState.Paused : VideoPlaybackState.Opening);
                 break;
             case ExoStateReady:
                 if (!opened)
@@ -326,10 +374,14 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
         }
         try
         {
-            if (visualGate.CurrentVisual is { } currentVisual && source is not null && renderingMode == "OpenGL ES (initializing)" && DateTimeOffset.UtcNow >= surfaceDeadline)
+            if (visualGate.CurrentVisual is { } currentVisual && source is not null && renderingMode == "OpenGL ES (initializing)")
             {
-                SurfaceFailed(currentVisual, currentVisual.VisualGeneration, new InvalidOperationException("The Avalonia OpenGL video surface did not initialize within 15 seconds."));
-                return;
+                ArmSurfaceDeadlineIfRenderable();
+                if (surfaceTimeoutArmed && DateTimeOffset.UtcNow >= surfaceDeadline)
+                {
+                    SurfaceFailed(currentVisual, currentVisual.VisualGeneration, new InvalidOperationException("The Avalonia OpenGL video surface did not initialize within 15 seconds."));
+                    return;
+                }
             }
             if (source is null)
             {
@@ -351,6 +403,8 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     private void Fail(string message, Exception? ex, VideoErrorCode code = VideoErrorCode.Unknown)
     {
         SetState(VideoPlaybackState.Failed);
+        Notify(nameof(CanPause));
+        Notify(nameof(CanSeek));
         UpdateTimerState();
         Error?.Invoke(this, new VideoErrorEventArgs(message, ex, code));
     }
@@ -402,6 +456,12 @@ public sealed class AndroidVideoPlayer : IVideoPlayer, IVisualVideoPlayer
     {
         public void OnPlaybackStateChanged(int playbackState) => owner.SyncPlayerState();
         public void OnIsPlayingChanged(bool isPlaying) => owner.SyncPlayerState();
+        public void OnPlayWhenReadyChanged(bool playWhenReady, int reason)
+        {
+            if (owner.disposed) return;
+            owner.SyncPlayerState();
+            owner.Notify(nameof(CanPauseWhileOpening));
+        }
         public void OnPlayerError(PlaybackException? error)
         {
             if (!owner.disposed)

@@ -2,10 +2,11 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Metadata;
+using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Interactivity;
-using Avalonia.Markup.Xaml;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -14,6 +15,7 @@ using LuminaUI.Controls;
 using LuminaUI.Enums;
 using LuminaUI.Localization;
 using System.ComponentModel;
+using System.Globalization;
 using System.Resources;
 
 namespace LuminaUI.Video;
@@ -47,7 +49,6 @@ namespace LuminaUI.Video;
 public class VideoPlayerControl : TemplatedControl
 {
     private const string ResourceBaseName = "LuminaUI.Video.Localization.Resources.LuminaVideoStrings";
-    private static readonly Uri DefaultThemeUri = new("avares://LuminaUI.Video/Themes/VideoPlayerControl.axaml");
 
     private static readonly double[] PlaybackSpeedOptions = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
@@ -138,6 +139,7 @@ public class VideoPlayerControl : TemplatedControl
         FocusableProperty.OverrideDefaultValue<VideoPlayerControl>(true);
         LuminaLocalization.RegisterResourceManager(
             new ResourceManager(ResourceBaseName, typeof(VideoPlayerControl).Assembly),
+            CultureInfo.GetCultureInfo("en"),
             priority: 50);
     }
 
@@ -361,7 +363,7 @@ public class VideoPlayerControl : TemplatedControl
         if (e.Handled || Player is not { } player) return;
         switch (e.Key)
         {
-            case Key.Space when IsPlayerReady(player):
+            case Key.Space when CanTogglePlayPause(player):
                 TogglePlayPause();
                 e.Handled = true;
                 break;
@@ -401,9 +403,9 @@ public class VideoPlayerControl : TemplatedControl
         if (this.TryFindResource(typeof(VideoPlayerControl), ActualThemeVariant, out _))
             return;
 
-        var dict = (IResourceDictionary)AvaloniaXamlLoader.Load(DefaultThemeUri);
-        Resources.MergedDictionaries.Add(dict);
-        if (dict.TryGetResource(typeof(VideoPlayerControl), ActualThemeVariant, out var themeObj) && themeObj is ControlTheme controlTheme)
+        var defaultTheme = new LuminaVideoTheme();
+        Resources.MergedDictionaries.Add(defaultTheme.Resources);
+        if (defaultTheme.Resources.TryGetResource(typeof(VideoPlayerControl), ActualThemeVariant, out var themeObj) && themeObj is ControlTheme controlTheme)
             SetCurrentValue(ThemeProperty, controlTheme);
         defaultResourcesAttached = true;
     }
@@ -542,18 +544,34 @@ public class VideoPlayerControl : TemplatedControl
 
     private Flyout CreateSpeedFlyout()
     {
-        var presenterTheme = new ControlTheme(typeof(FlyoutPresenter));
-        presenterTheme.Setters.Add(new Setter(BackgroundProperty, Brushes.Transparent));
-        presenterTheme.Setters.Add(new Setter(BorderBrushProperty, Brushes.Transparent));
-        presenterTheme.Setters.Add(new Setter(BorderThicknessProperty, new Thickness(0)));
-        presenterTheme.Setters.Add(new Setter(PaddingProperty, new Thickness(0)));
-        presenterTheme.Setters.Add(new Setter(MinWidthProperty, 0.0));
-        presenterTheme.Setters.Add(new Setter(MinHeightProperty, 0.0));
+        ControlTheme presenterTheme;
+        if (this.TryFindResource("LuminaVideoSpeedFlyoutPresenterTheme", ThemeVariant.Dark, out var themeObj) &&
+            themeObj is ControlTheme foundTheme)
+        {
+            presenterTheme = foundTheme;
+        }
+        else
+        {
+            presenterTheme = new ControlTheme(typeof(FlyoutPresenter));
+            presenterTheme.Setters.Add(new Setter(BackgroundProperty, Brushes.Transparent));
+            presenterTheme.Setters.Add(new Setter(BorderBrushProperty, Brushes.Transparent));
+            presenterTheme.Setters.Add(new Setter(BorderThicknessProperty, new Thickness(0)));
+            presenterTheme.Setters.Add(new Setter(PaddingProperty, new Thickness(0)));
+            presenterTheme.Setters.Add(new Setter(MinWidthProperty, 0.0));
+            presenterTheme.Setters.Add(new Setter(MinHeightProperty, 0.0));
+            presenterTheme.Setters.Add(new Setter(TemplateProperty, new FuncControlTemplate<FlyoutPresenter>((presenter, _) =>
+                new ContentPresenter
+                {
+                    Name = "PART_ContentPresenter",
+                    [!ContentPresenter.ContentProperty] = presenter[!ContentControl.ContentProperty],
+                    [!ContentPresenter.ContentTemplateProperty] = presenter[!ContentControl.ContentTemplateProperty],
+                })));
+        }
 
         var flyout = new Flyout
         {
             Placement = PlacementMode.Top,
-            ShowMode = FlyoutShowMode.TransientWithDismissOnPointerMoveAway,
+            ShowMode = FlyoutShowMode.Transient,
             FlyoutPresenterTheme = presenterTheme,
         };
         flyout.Opened += OnSpeedFlyoutOpened;
@@ -564,6 +582,10 @@ public class VideoPlayerControl : TemplatedControl
     private void PopulateSpeedFlyout(Flyout flyout)
     {
         var currentRate = Player?.PlaybackRate ?? 1.0;
+        ControlTheme? optionTheme = this.TryFindResource("LuminaVideoSpeedOptionButtonTheme", ThemeVariant.Dark, out var btnThemeObj) &&
+                                    btnThemeObj is ControlTheme foundBtnTheme
+            ? foundBtnTheme
+            : null;
         var panel = new StackPanel { Spacing = 2, MinWidth = 76 };
         foreach (var rate in PlaybackSpeedOptions)
         {
@@ -571,20 +593,28 @@ public class VideoPlayerControl : TemplatedControl
             var optionButton = new Button
             {
                 Content = FormatSpeed(rate),
-                HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Center,
-                Height = 28,
-                Padding = new Thickness(12, 0),
-                CornerRadius = new CornerRadius(7),
-                FontSize = 12,
-                FontWeight = selected ? FontWeight.SemiBold : FontWeight.Normal,
-                Foreground = Brushes.White,
-                Background = selected
-                    ? new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF))
-                    : Brushes.Transparent,
-                BorderThickness = default,
-                Cursor = new Cursor(StandardCursorType.Hand),
+                Theme = optionTheme,
             };
+            if (optionTheme is not null)
+            {
+                optionButton.Classes.Set("active", selected);
+            }
+            else
+            {
+                optionButton.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch;
+                optionButton.HorizontalContentAlignment = Avalonia.Layout.HorizontalAlignment.Center;
+                optionButton.Height = 28;
+                optionButton.Padding = new Thickness(12, 0);
+                optionButton.CornerRadius = new CornerRadius(7);
+                optionButton.FontSize = 12;
+                optionButton.FontWeight = selected ? FontWeight.SemiBold : FontWeight.Normal;
+                optionButton.Foreground = Brushes.White;
+                optionButton.Background = selected
+                    ? new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF))
+                    : Brushes.Transparent;
+                optionButton.BorderThickness = default;
+                optionButton.Cursor = new Cursor(StandardCursorType.Hand);
+            }
             optionButton.Click += (_, _) =>
             {
                 Execute(p => p.PlaybackRate = rate, clearError: false);
@@ -593,14 +623,18 @@ public class VideoPlayerControl : TemplatedControl
             panel.Children.Add(optionButton);
         }
 
-        flyout.Content = new Border
+        flyout.Content = new ThemeVariantScope
         {
-            Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x14, 0x16, 0x1E)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF)),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(4),
-            Child = panel,
+            RequestedThemeVariant = ThemeVariant.Dark,
+            Child = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x14, 0x16, 0x1E)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(4),
+                Child = panel,
+            }
         };
     }
 
@@ -616,7 +650,7 @@ public class VideoPlayerControl : TemplatedControl
         seeking = false;
         suppressSeekUntilRelease = false;
         changingVolume = false;
-        keyboardNavigation = false;
+        keyboardNavigation = toolbar is { IsKeyboardFocusWithin: true };
         ScheduleHide();
     }
 
@@ -631,7 +665,7 @@ public class VideoPlayerControl : TemplatedControl
                 fullScreenRequested.Invoke(this, EventArgs.Empty);
             e.Handled = true;
         }
-        else if (IsPlayerReady(Player) && (e.ClickCount == 1 || fullScreenRequested is null))
+        else if (CanTogglePlayPause(Player) && (e.ClickCount == 1 || fullScreenRequested is null))
         {
             if (fullScreenRequested is not null)
             {
@@ -655,7 +689,7 @@ public class VideoPlayerControl : TemplatedControl
     private void OnSingleClickTimerTick(object? sender, EventArgs e)
     {
         singleClickTimer.Stop();
-        if (IsPlayerReady(Player))
+        if (CanTogglePlayPause(Player))
             TogglePlayPause();
     }
 
@@ -812,7 +846,7 @@ public class VideoPlayerControl : TemplatedControl
         singleClickTimer.Stop();
         Execute(p =>
         {
-            if (p.State == VideoPlaybackState.Playing)
+            if (p.State is VideoPlaybackState.Playing or VideoPlaybackState.Opening)
             {
                 if (p.CanPause) p.Pause();
             }
@@ -841,7 +875,16 @@ public class VideoPlayerControl : TemplatedControl
             action(player);
             RefreshControls();
         }
-        catch (Exception ex) { ReportError(new VideoErrorEventArgs(ex.Message, ex)); }
+        catch (Exception ex)
+        {
+            var code = ex switch
+            {
+                FileNotFoundException => VideoErrorCode.SourceNotFound,
+                ArgumentException => VideoErrorCode.InvalidSource,
+                _ => VideoErrorCode.Unknown,
+            };
+            ReportError(new VideoErrorEventArgs(ex.Message, ex, code));
+        }
         RevealControls();
     }
 
@@ -868,6 +911,14 @@ public class VideoPlayerControl : TemplatedControl
     private static bool IsPlayerReady(IVideoPlayer? player) =>
         player?.State is VideoPlaybackState.Playing or VideoPlaybackState.Paused or VideoPlaybackState.Stopped or VideoPlaybackState.Ended;
 
+    private static bool CanTogglePlayPause(IVideoPlayer? player) =>
+        player?.State switch
+        {
+            VideoPlaybackState.Playing => player.CanPause,
+            VideoPlaybackState.Opening => player.CanPause && player.CanPauseWhileOpening,
+            _ => IsPlayerReady(player)
+        };
+
     private void RefreshControls()
     {
         var player = Player;
@@ -886,7 +937,7 @@ public class VideoPlayerControl : TemplatedControl
 
         if (centerPlayButton is not null)
         {
-            var showCenter = state is VideoPlaybackState.Paused or VideoPlaybackState.Ended;
+            var showCenter = state is VideoPlaybackState.Paused or VideoPlaybackState.Stopped or VideoPlaybackState.Ended;
             centerPlayButton.IsVisible = showCenter;
             if (showCenter)
             {
@@ -905,8 +956,9 @@ public class VideoPlayerControl : TemplatedControl
 
         if (playButton is not null)
         {
-            var isPlaying = state == VideoPlaybackState.Playing;
-            playButton.IsEnabled = ready && (!isPlaying || player?.CanPause == true);
+            var isPlaying = state == VideoPlaybackState.Playing ||
+                (state == VideoPlaybackState.Opening && player?.CanPauseWhileOpening == true);
+            playButton.IsEnabled = CanTogglePlayPause(player);
             SetIcon(playButton,
                 isPlaying ? PauseIconGeometry : PlayIconGeometry,
                 isPlaying ? 14 : 15,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Linq;
 using System.Windows.Input;
 using Avalonia;
@@ -21,6 +22,8 @@ public class LuminaPagination : TemplatedControl
     private StackPanel? _itemsHost;
 
     private TextBox? _quickJumpBox;
+
+    private ComboBox? _pageSizeSelector;
 
     private string _pageInfoText = string.Empty;
 
@@ -219,14 +222,42 @@ public class LuminaPagination : TemplatedControl
             _quickJumpBox.KeyDown -= OnQuickJumpKeyDown;
             _quickJumpBox.LostFocus -= OnQuickJumpLostFocus;
         }
+        if (_pageSizeSelector != null)
+        {
+            _pageSizeSelector.SelectionChanged -= OnPageSizeSelectionChanged;
+            _pageSizeSelector.Items.CollectionChanged -= OnPageSizeItemsChanged;
+        }
         _itemsHost = e.NameScope.FindRequired<StackPanel>("PART_ItemsHost");
         _quickJumpBox = e.NameScope.Find<TextBox>("PART_QuickJumpBox");
+        _pageSizeSelector = e.NameScope.Find<ComboBox>("PART_PageSizeSelector");
         if (_quickJumpBox != null)
         {
             _quickJumpBox.KeyDown += OnQuickJumpKeyDown;
             _quickJumpBox.LostFocus += OnQuickJumpLostFocus;
         }
+        if (_pageSizeSelector != null)
+        {
+            _pageSizeSelector.SelectionChanged += OnPageSizeSelectionChanged;
+            _pageSizeSelector.Items.CollectionChanged += OnPageSizeItemsChanged;
+        }
         Rebuild();
+    }
+
+    private void OnPageSizeSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_pageSizeSelector?.SelectedItem is not int size)
+            return;
+
+        if (size > 0)
+            SetCurrentValue(PageSizeProperty, size);
+        else
+            _pageSizeSelector.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, PageSize);
+    }
+
+    private void OnPageSizeItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (_pageSizeSelector != null && _pageSizeSelector.Items.Contains(PageSize))
+            _pageSizeSelector.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, PageSize);
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)

@@ -455,6 +455,7 @@ public class LuminaImage : TemplatedControl
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        ++_loadVersion;
         CancelLoad();
         UnsubscribeLocalization();
         base.OnDetachedFromVisualTree(e);
@@ -495,10 +496,10 @@ public class LuminaImage : TemplatedControl
             return;
         }
 
-        _loadCancellation = new CancellationTokenSource();
-        CancellationToken token = _loadCancellation.Token;
+        CancellationTokenSource cts = new CancellationTokenSource();
+        _loadCancellation = cts;
         SetLoading();
-        _ = LoadAsync(Source, options, version, token);
+        _ = LoadAsync(Source, options, version, cts);
     }
 
     protected override Size ArrangeOverride(Size finalSize)
@@ -515,8 +516,9 @@ public class LuminaImage : TemplatedControl
         return result;
     }
 
-    private async Task LoadAsync(object? source, LuminaImageLoadOptions options, int version, CancellationToken cancellationToken)
+    private async Task LoadAsync(object? source, LuminaImageLoadOptions options, int version, CancellationTokenSource cancellationSource)
     {
+        CancellationToken cancellationToken = cancellationSource.Token;
         try
         {
             ILuminaImageLoader loader = Loader ?? ImageLoader;
@@ -528,7 +530,7 @@ public class LuminaImage : TemplatedControl
 
             if (image != null)
             {
-                LuminaImagePresentationQueue.Enqueue(this, image, source, version, cancellationToken);
+                LuminaImagePresentationQueue.Enqueue(this, image, source, version, CancellationToken.None);
             }
             else
             {
@@ -551,6 +553,10 @@ public class LuminaImage : TemplatedControl
                     SetFailed(ex.Message);
                 }
             });
+        }
+        finally
+        {
+            cancellationSource.Dispose();
         }
     }
 
@@ -657,9 +663,15 @@ public class LuminaImage : TemplatedControl
     {
         if (_loadCancellation != null)
         {
-            _loadCancellation.Cancel();
-            _loadCancellation.Dispose();
+            CancellationTokenSource cts = _loadCancellation;
             _loadCancellation = null;
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 

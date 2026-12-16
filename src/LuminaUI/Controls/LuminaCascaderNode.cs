@@ -28,7 +28,7 @@ public class LuminaCascaderNode : AvaloniaObject
 
     public Func<LuminaCascaderNode, Task<IEnumerable<LuminaCascaderNode>>>? LoadChildrenAsync { get; set; }
 
-    public bool IsLeaf => Children.Count == 0 && !HasUnloadedChildren && LoadChildrenAsync == null;
+    public bool IsLeaf => Children.Count == 0 && !HasUnloadedChildren && (LoadChildrenAsync == null || IsLoaded);
 
     public bool IsActive
     {

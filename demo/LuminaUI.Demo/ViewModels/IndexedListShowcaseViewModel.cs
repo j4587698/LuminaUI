@@ -42,7 +42,7 @@ public partial class IndexedListShowcaseViewModel : ObservableObject
     public IndexedListShowcaseViewModel()
     {
         BuildDynamicSections();
-        LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        DemoWeakEvents.SubscribeLanguageChanged(this, vm => vm.OnLanguageChanged(null, EventArgs.Empty));
     }
 
     [ObservableProperty]

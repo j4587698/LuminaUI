@@ -10,6 +10,8 @@
     <CornerRadius x:Key="DataGridColumnHeaderCornerRadius">6</CornerRadius>
     <StreamGeometry x:Key="DataGridColumnHeaderAscendingGlyph">M7 4L12 10H2L7 4Z</StreamGeometry>
     <StreamGeometry x:Key="DataGridColumnHeaderDescendingGlyph">M7 12L2 6H12L7 12Z</StreamGeometry>
+    <StreamGeometry x:Key="DataGridSortIconAscendingPath">M7 4L12 10H2L7 4Z</StreamGeometry>
+    <StreamGeometry x:Key="DataGridSortIconDescendingPath">M7 12L2 6H12L7 12Z</StreamGeometry>
 
     <Thickness x:Key="DataGridRowHeaderMargin">8,0</Thickness>
     <CornerRadius x:Key="DataGridRowCornerRadius">6</CornerRadius>
@@ -17,6 +19,8 @@
 
     <x:Double x:Key="DataGridRowGroupHeaderMinHeight">38</x:Double>
     <StreamGeometry x:Key="DataGridRowGroupHeaderExpandIconGlyph">M5 3L11 8L5 13V3Z</StreamGeometry>
+    <StreamGeometry x:Key="DataGridRowGroupHeaderIconClosedPath">M5 3L11 8L5 13V3Z</StreamGeometry>
+    <StreamGeometry x:Key="DataGridRowGroupHeaderIconOpenedPath">M3 5L8 11L13 5H3Z</StreamGeometry>
     <x:Double x:Key="DataGridRowGroupHeaderVisualStrokeThickness">1</x:Double>
 
     <CornerRadius x:Key="DataGridDisabledCornerRadius">8</CornerRadius>

@@ -573,7 +573,7 @@
                                                FontSize="{TemplateBinding FontSize}"
                                                FontWeight="{TemplateBinding FontWeight}"
                                                Foreground="{TemplateBinding Foreground}"
-                                               Text="{DynamicResource STRING_DATEPICKER_DAY_TEXT}"
+                                               Text="{DynamicResource StringDatePickerDayText}"
                                                TextAlignment="Center" />
                                     <TextBlock Name="PART_MonthTextBlock"
                                                Padding="{DynamicResource LuminaPickerTextPadding}"
@@ -583,7 +583,7 @@
                                                FontSize="{TemplateBinding FontSize}"
                                                FontWeight="{TemplateBinding FontWeight}"
                                                Foreground="{TemplateBinding Foreground}"
-                                               Text="{DynamicResource STRING_DATEPICKER_MONTH_TEXT}"
+                                               Text="{DynamicResource StringDatePickerMonthText}"
                                                TextAlignment="Center" />
                                     <TextBlock Name="PART_YearTextBlock"
                                                Padding="{DynamicResource LuminaPickerTextPadding}"
@@ -593,7 +593,7 @@
                                                FontSize="{TemplateBinding FontSize}"
                                                FontWeight="{TemplateBinding FontWeight}"
                                                Foreground="{TemplateBinding Foreground}"
-                                               Text="{DynamicResource STRING_DATEPICKER_YEAR_TEXT}"
+                                               Text="{DynamicResource StringDatePickerYearText}"
                                                TextAlignment="Center" />
                                     <Rectangle Name="PART_FirstSpacer"
                                                Grid.Column="1"
@@ -708,7 +708,7 @@
                                                    FontSize="{TemplateBinding FontSize}"
                                                    FontWeight="{TemplateBinding FontWeight}"
                                                    Foreground="{TemplateBinding Foreground}"
-                                                   Text="{DynamicResource STRING_TIMEPICKER_HOUR_TEXT}"
+                                                   Text="{DynamicResource StringTimePickerHourText}"
                                                    TextAlignment="Center" />
                                     </Border>
 
@@ -730,7 +730,7 @@
                                                    FontSize="{TemplateBinding FontSize}"
                                                    FontWeight="{TemplateBinding FontWeight}"
                                                    Foreground="{TemplateBinding Foreground}"
-                                                   Text="{DynamicResource STRING_TIMEPICKER_MINUTE_TEXT}"
+                                                   Text="{DynamicResource StringTimePickerMinuteText}"
                                                    TextAlignment="Center" />
                                     </Border>
 
@@ -752,7 +752,7 @@
                                                    FontSize="{TemplateBinding FontSize}"
                                                    FontWeight="{TemplateBinding FontWeight}"
                                                    Foreground="{TemplateBinding Foreground}"
-                                                   Text="{DynamicResource STRING_TIMEPICKER_SECOND_TEXT}"
+                                                   Text="{DynamicResource StringTimePickerSecondText}"
                                                    TextAlignment="Center" />
                                     </Border>
 
@@ -841,7 +841,7 @@
             <Setter Property="CornerRadius" Value="{DynamicResource LuminaSliderTrackCornerRadius}" />
         </Style>
 
-        <Style Selector="^ /template/ Border#PART_SelectionRange">
+        <Style Selector="^ /template/ Track#PART_Track RepeatButton#PART_DecreaseButton">
             <Setter Property="Background" Value="{DynamicResource LuminaPrimaryBrush}" />
         </Style>
 

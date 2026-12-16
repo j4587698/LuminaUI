@@ -89,7 +89,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                     <DataGridTemplateColumn.CellEditingTemplate>
                                         <DataTemplate x:DataType="vm:DataGridOrderViewModel">
-                                            <ComboBox ItemsSource="{Binding $parent[ContentPage].DataContext.StatusOptions}"
+                                            <ComboBox ItemsSource="{Binding $parent[ContentPage].((vm:DataGridShowcaseViewModel)DataContext).StatusOptions}"
                                                       SelectedItem="{Binding Status}"
                                                       HorizontalAlignment="Stretch" />
                                         </DataTemplate>

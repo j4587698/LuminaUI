@@ -1,10 +1,14 @@
 using Avalonia;
 using Avalonia.Headless;
 using LuminaUI;
+using Xunit;
 
 [assembly: AvaloniaTestApplication(typeof(LuminaUI.Tests.TestAppBuilder))]
 
 namespace LuminaUI.Tests;
+
+[CollectionDefinition("Localization state", DisableParallelization = true)]
+public sealed class LocalizationStateCollection;
 
 /// <summary>
 /// Hosts the headless application every <c>[AvaloniaFact]</c> runs inside.

@@ -53,7 +53,7 @@ public class LuminaMarkdown : TemplatedControl
     /// also turns on features this renderer has no mapping for (footnotes, math, diagrams).
     /// </summary>
     private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
-        .UseEmphasisExtras()
+        .UseEmphasisExtras(global::Markdig.Extensions.EmphasisExtras.EmphasisExtraOptions.Strikethrough)
         .UseAutoLinks()
         .UsePipeTables()
         .UseTaskLists()
@@ -136,7 +136,9 @@ public class LuminaMarkdown : TemplatedControl
             return;
         }
 
-        Point position = args.GetPosition(block);
+        Point rawPosition = args.GetPosition(block);
+        Thickness padding = block.Padding;
+        Point position = new(rawPosition.X - padding.Left, rawPosition.Y - padding.Top);
         TextHitTestResult hit = layout.HitTestPoint(position);
 
         if (!hit.IsInside)

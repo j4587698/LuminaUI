@@ -464,7 +464,8 @@ public class LuminaLineChart : Control
             if (_isDirty)
             {
                 didRebuild = true;
-                bool wantTransition = _rebuildDueToDataChange && TransitionDuration > 0.0;
+                double transitionDuration = ChartDrawing.Finite(TransitionDuration, 0.0);
+                bool wantTransition = _rebuildDueToDataChange && transitionDuration > 0.0;
                 _transitionPrev = wantTransition ? CaptureTransitionPoints() : null;
 
                 Rebuild();
@@ -916,9 +917,13 @@ public class LuminaLineChart : Control
 
     private void OnTransitionTick(object? sender, EventArgs e)
     {
-        _transitionT = Math.Min(1.0, _transitionSw.Elapsed.TotalMilliseconds / Math.Max(1.0, TransitionDuration));
-        if (_transitionT >= 1.0)
+        double duration = ChartDrawing.Finite(TransitionDuration, 0.0);
+        _transitionT = duration <= 0.0
+            ? 1.0
+            : Math.Min(1.0, _transitionSw.Elapsed.TotalMilliseconds / Math.Max(1.0, duration));
+        if (!double.IsFinite(_transitionT) || _transitionT >= 1.0)
         {
+            _transitionT = 1.0;
             _inTransition = false;
             _transitionPrev = null;
             StopTransitionTimer();
@@ -1099,7 +1104,7 @@ public class LuminaLineChart : Control
     {
         _labelTypeface = ChartDrawing.CreateTypeface(this);
         IBrush labelBrush = AxisLabelBrush ?? Brushes.Gray;
-        double fontSize = AxisLabelFontSize;
+        double fontSize = Math.Max(1.0, ChartDrawing.Finite(AxisLabelFontSize, 11.0));
         bool showLabels = ShowAxisLabels;
 
         GenerateNumericTicks(_yScale, _yTickValues);
@@ -1216,7 +1221,7 @@ public class LuminaLineChart : Control
     {
         if (_xAxis.Categories != null && index >= 0 && index < _xAxis.Categories.Count)
         {
-            return _xAxis.Categories[(int)index];
+            return _xAxis.Categories[(int)index] ?? string.Empty;
         }
 
         return _xAxis.LabelFormatter?.Invoke(index) ?? index.ToString(CultureInfo.CurrentCulture);
@@ -1473,7 +1478,8 @@ public class LuminaLineChart : Control
         for (int index = 0; index < count - 1; index++)
         {
             double h = px[index + 1] - px[index];
-            slopes[index] = h > 0.0 ? (py[index + 1] - py[index]) / h : 0.0;
+            double slope = h > 0.0 ? (py[index + 1] - py[index]) / h : 0.0;
+            slopes[index] = double.IsFinite(slope) ? slope : 0.0;
         }
 
         var tangents = new double[count];
@@ -1482,14 +1488,14 @@ public class LuminaLineChart : Control
         for (int index = 1; index < count - 1; index++)
         {
             // Zero at local extrema and wherever the curve flattens, so it cannot overshoot.
-            tangents[index] = slopes[index - 1] * slopes[index] <= 0.0
-                ? 0.0
-                : (slopes[index - 1] + slopes[index]) / 2.0;
+            double prod = slopes[index - 1] * slopes[index];
+            double avg = (slopes[index - 1] + slopes[index]) / 2.0;
+            tangents[index] = prod <= 0.0 || !double.IsFinite(avg) ? 0.0 : avg;
         }
 
         for (int index = 0; index < count - 1; index++)
         {
-            if (slopes[index] == 0.0)
+            if (slopes[index] == 0.0 || !double.IsFinite(slopes[index]))
             {
                 tangents[index] = 0.0;
                 tangents[index + 1] = 0.0;
@@ -1499,7 +1505,12 @@ public class LuminaLineChart : Control
             double alpha = tangents[index] / slopes[index];
             double beta = tangents[index + 1] / slopes[index];
             double magnitude = (alpha * alpha) + (beta * beta);
-            if (magnitude > 9.0)
+            if (!double.IsFinite(magnitude))
+            {
+                tangents[index] = 0.0;
+                tangents[index + 1] = 0.0;
+            }
+            else if (magnitude > 9.0)
             {
                 double tau = 3.0 / Math.Sqrt(magnitude);
                 tangents[index] = tau * alpha * slopes[index];
@@ -1556,9 +1567,9 @@ public class LuminaLineChart : Control
         double previous = double.NegativeInfinity;
         int pointIndex = 0;
 
-        foreach (LuminaChartPoint point in source.Points)
+        foreach (LuminaChartPoint? point in source.Points)
         {
-            if (point.IsEmpty)
+            if (point == null || point.IsEmpty)
             {
                 pointIndex++;
                 continue;
@@ -1811,9 +1822,9 @@ public class LuminaLineChart : Control
                 continue;
             }
 
-            foreach (LuminaChartPoint point in item.Points)
+            foreach (LuminaChartPoint? point in item.Points)
             {
-                if (!point.IsEmpty)
+                if (point != null && !point.IsEmpty)
                 {
                     result.Add(item);
                     break;
@@ -1843,10 +1854,10 @@ public class LuminaLineChart : Control
             int categoryCount = 0;
             if (item.Points != null)
             {
-                foreach (LuminaChartPoint point in item.Points)
+                foreach (LuminaChartPoint? point in item.Points)
                 {
                     categoryCount++;
-                    if (point.IsEmpty)
+                    if (point == null || point.IsEmpty)
                     {
                         continue;
                     }
@@ -1958,13 +1969,19 @@ public class LuminaLineChart : Control
     /// </summary>
     private static double EnforceTickBudget(double min, double max, double step)
     {
-        double count = (max - min) / step;
-        if (!double.IsFinite(count) || count <= MaxTickCount)
+        double span = max - min;
+        if (!double.IsFinite(span) || span <= 0.0 || !double.IsFinite(step) || step <= 0.0)
         {
             return step;
         }
 
-        double widened = NiceNum((max - min) / MaxTickCount, round: false);
+        double count = span / step;
+        if (double.IsFinite(count) && count <= MaxTickCount)
+        {
+            return step;
+        }
+
+        double widened = NiceNum(span / MaxTickCount, round: false);
         return double.IsFinite(widened) && widened > step ? widened : step;
     }
 
@@ -1995,7 +2012,7 @@ public class LuminaLineChart : Control
 
     private double EstimateCategoryLabelWidth(int categoryCount)
     {
-        double fontSize = AxisLabelFontSize;
+        double fontSize = Math.Max(1.0, ChartDrawing.Finite(AxisLabelFontSize, 11.0));
         IReadOnlyList<string>? categories = _xAxis.Categories;
         if (categories is not { Count: > 0 })
         {
@@ -2039,9 +2056,9 @@ public class LuminaLineChart : Control
             }
 
             double prev = double.NaN;
-            foreach (LuminaChartPoint pt in s.Points)
+            foreach (LuminaChartPoint? pt in s.Points)
             {
-                if (pt.IsEmpty || !double.IsFinite(pt.X))
+                if (pt == null || pt.IsEmpty || !double.IsFinite(pt.X))
                 {
                     continue;
                 }
@@ -2097,8 +2114,15 @@ public class LuminaLineChart : Control
             return;
         }
 
+        const double SafeBound = double.MaxValue / 4.0;
+        if (Math.Abs(min) > SafeBound)
+        {
+            min = Math.Clamp(min, -SafeBound, SafeBound);
+            max = min;
+        }
+
         double pad = Math.Abs(min) * 0.1;
-        if (pad <= 0.0)
+        if (pad <= 0.0 || !double.IsFinite(pad))
         {
             pad = 1.0;
         }
@@ -2179,7 +2203,7 @@ public class LuminaLineChart : Control
     private void DrawGridLines(DrawingContext context)
     {
         IBrush gridBrush = GridLineBrush ?? Brushes.Gray;
-        var gridPen = new Pen(gridBrush, Math.Max(0.5, GridLineThickness));
+        var gridPen = new Pen(gridBrush, Math.Max(0.5, ChartDrawing.Finite(GridLineThickness, 1.0)));
 
         foreach (double tick in _yTickValues)
         {
@@ -2659,7 +2683,7 @@ public class LuminaLineChart : Control
 
         IBrush background = TooltipBackgroundBrush ?? Brushes.SlateGray;
         IBrush textBrush = TooltipTextBrush ?? Brushes.White;
-        double fontSize = AxisLabelFontSize;
+        double fontSize = Math.Max(1.0, ChartDrawing.Finite(AxisLabelFontSize, 11.0));
 
         bool matchesChanged = _cachedTooltipMatches.Count != _overlayMatches.Count;
         if (!matchesChanged)

@@ -119,12 +119,26 @@ public class LuminaOutlinedTextBlock : Control
             change.Property == StrokeProperty ||
             change.Property == StrokeThicknessProperty)
         {
-            _textLayout = null;
+            DisposeTextLayout();
             _textGeometry = null;
             _builtWidth = double.NaN;
             InvalidateMeasure();
             InvalidateVisual();
         }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromVisualTree(e);
+        DisposeTextLayout();
+        _textGeometry = null;
+        _builtWidth = double.NaN;
+    }
+
+    private void DisposeTextLayout()
+    {
+        _textLayout?.Dispose();
+        _textLayout = null;
     }
 
     protected override Size MeasureOverride(Size availableSize)
@@ -175,10 +189,10 @@ public class LuminaOutlinedTextBlock : Control
 
     private void BuildText(double maxWidth)
     {
+        DisposeTextLayout();
         var text = Text;
         if (string.IsNullOrEmpty(text))
         {
-            _textLayout = null;
             _textGeometry = null;
             return;
         }

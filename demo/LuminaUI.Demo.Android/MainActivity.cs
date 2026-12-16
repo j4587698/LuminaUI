@@ -21,11 +21,15 @@ namespace LuminaUI.Demo.Android;
     MainLauncher = true,
     LaunchMode = LaunchMode.SingleTop,
     WindowSoftInputMode = SoftInput.AdjustNothing,
-    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.UiMode)]
+    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Density | ConfigChanges.UiMode | ConfigChanges.Locale | ConfigChanges.FontScale)]
 public class MainActivity : AvaloniaMainActivity
 {
+    private static MainActivity? s_activeActivity;
+
     protected override void OnCreate(Bundle? savedInstanceState)
     {
+        AndroidX.Core.SplashScreen.SplashScreen.InstallSplashScreen(this);
+        s_activeActivity = this;
         DemoPlatformServices.CreateVideoPlayer = () => new AndroidVideoPlayer();
         DemoPlatformServices.GetVideoRenderingMode = player => ((AndroidVideoPlayer)player).RenderingMode;
         DemoPlatformServices.SetVideoFullscreen = SetVideoFullscreen;
@@ -50,10 +54,14 @@ public class MainActivity : AvaloniaMainActivity
     protected override void OnDestroy()
     {
         LuminaThemeManager.ThemeModeChanged -= OnThemeModeChanged;
-        DemoPlatformServices.ExitApplication = null;
-        DemoPlatformServices.CreateVideoPlayer = null;
-        DemoPlatformServices.GetVideoRenderingMode = null;
-        DemoPlatformServices.SetVideoFullscreen = null;
+        if (ReferenceEquals(s_activeActivity, this))
+        {
+            s_activeActivity = null;
+            DemoPlatformServices.ExitApplication = null;
+            DemoPlatformServices.CreateVideoPlayer = null;
+            DemoPlatformServices.GetVideoRenderingMode = null;
+            DemoPlatformServices.SetVideoFullscreen = null;
+        }
         base.OnDestroy();
     }
 

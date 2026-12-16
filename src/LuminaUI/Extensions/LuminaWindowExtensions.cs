@@ -40,8 +40,8 @@ public static class LuminaWindowExtensions
         }
 
         var scaling = window.RenderScaling <= 0 ? 1 : window.RenderScaling;
-        var x = (int)(screen.Bounds.X + screen.WorkingArea.Width / 2.0 - window.Bounds.Width * scaling / 2.0);
-        var y = (int)(screen.Bounds.Y + screen.WorkingArea.Height / 2.0 - window.Bounds.Height * scaling / 2.0);
+        var x = (int)(screen.WorkingArea.X + screen.WorkingArea.Width / 2.0 - window.Bounds.Width * scaling / 2.0);
+        var y = (int)(screen.WorkingArea.Y + screen.WorkingArea.Height / 2.0 - window.Bounds.Height * scaling / 2.0);
         window.Position = new PixelPoint(x, y);
     }
 

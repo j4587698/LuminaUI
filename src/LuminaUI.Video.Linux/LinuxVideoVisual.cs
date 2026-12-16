@@ -20,6 +20,7 @@ internal sealed class LinuxVideoVisual : OpenGlControlBase
     private volatile bool glInitialized;
     private volatile bool glInitAttempted;
     private volatile bool stopped;
+    private volatile bool disposeRequested;
     private bool isHeadless;
     private TopLevel? attachedTopLevel;
     private DispatcherTimer? glFallbackTimer;
@@ -41,6 +42,15 @@ internal sealed class LinuxVideoVisual : OpenGlControlBase
     {
         stopped = true;
         StopGlFallbackTimer();
+    }
+
+    internal void RequestGlDispose()
+    {
+        disposeRequested = true;
+        stopped = true;
+        StopGlFallbackTimer();
+        if (glInitialized)
+            RequestNextFrameRendering();
     }
 
     public void NotifyFrameReady()
@@ -136,6 +146,12 @@ internal sealed class LinuxVideoVisual : OpenGlControlBase
 
     protected override void OnOpenGlRender(GlInterface gl, int fb)
     {
+        if (disposeRequested)
+        {
+            glInitialized = false;
+            owner.DetachOpenGlRenderer(this);
+            return;
+        }
         if (!glInitialized || stopped)
             return;
 

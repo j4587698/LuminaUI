@@ -120,48 +120,60 @@ public partial class ShellShowcasePage : LuminaPage
 
     private async void OnPushPreviewShellPageClicked(object? sender, RoutedEventArgs e)
     {
-        await PushPreviewShellPageAsync();
+        await RunSafeAsync(() => PushPreviewShellPageAsync());
     }
 
     private async void OnPushPreviewShellPageSlideClicked(object? sender, RoutedEventArgs e)
     {
-        await PushPreviewShellPageAsync(new PageSlide(TimeSpan.FromMilliseconds(240), PageSlide.SlideAxis.Horizontal));
+        await RunSafeAsync(() => PushPreviewShellPageAsync(new PageSlide(TimeSpan.FromMilliseconds(240), PageSlide.SlideAxis.Horizontal)));
     }
 
     private async void OnPushPreviewShellPageNoAnimationClicked(object? sender, RoutedEventArgs e)
     {
-        await PushPreviewShellPageAsync(LuminaShellPushOptions.WithoutPageTransition());
+        await RunSafeAsync(() => PushPreviewShellPageAsync(LuminaShellPushOptions.WithoutPageTransition()));
     }
 
     private async void OnPushPreviewShellPageNoHeaderClicked(object? sender, RoutedEventArgs e)
     {
-        await PushPreviewShellPageAsync(new LuminaShellPushOptions
+        await RunSafeAsync(() => PushPreviewShellPageAsync(new LuminaShellPushOptions
         {
             ShowShellHeader = false
-        });
+        }));
     }
 
     private async void OnPushPreviewShellPageNoMenuClicked(object? sender, RoutedEventArgs e)
     {
-        await PushPreviewShellPageAsync(new LuminaShellPushOptions
+        await RunSafeAsync(() => PushPreviewShellPageAsync(new LuminaShellPushOptions
         {
             ShowShellMenu = false
-        });
+        }));
     }
 
     private async void OnPushPreviewShellPageFullScreenClicked(object? sender, RoutedEventArgs e)
     {
-        await PushPreviewShellPageAsync(LuminaShellPushOptions.FullScreen());
+        await RunSafeAsync(() => PushPreviewShellPageAsync(LuminaShellPushOptions.FullScreen()));
     }
 
     private async void OnPopPreviewShellPageClicked(object? sender, RoutedEventArgs e)
     {
-        await PreviewShell.PopAsync();
+        await RunSafeAsync(() => PreviewShell.PopAsync());
     }
 
     private async void OnPopPreviewShellRootClicked(object? sender, RoutedEventArgs e)
     {
-        await PreviewShell.PopToRootAsync();
+        await RunSafeAsync(() => PreviewShell.PopToRootAsync());
+    }
+
+    private static async Task RunSafeAsync(Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError("ShellShowcasePage navigation failed: {0}", ex);
+        }
     }
 
     private void OnHeaderButtonsStandardClicked(object? sender, RoutedEventArgs e)
@@ -270,7 +282,7 @@ public partial class ShellShowcasePage : LuminaPage
             Content = LuminaLocalization.Get("Sandbox.ShellShowcase.PushShellPage"),
             HorizontalAlignment = HorizontalAlignment.Left
         };
-        pushButton.Click += async (_, _) => await PushPreviewShellPageAsync();
+        pushButton.Click += async (_, _) => await RunSafeAsync(() => PushPreviewShellPageAsync());
 
         var popButton = new Button
         {
@@ -278,7 +290,7 @@ public partial class ShellShowcasePage : LuminaPage
             Content = LuminaLocalization.Get("Sandbox.ShellShowcase.PopShellPage"),
             HorizontalAlignment = HorizontalAlignment.Left
         };
-        popButton.Click += async (_, _) => await PreviewShell.PopAsync();
+        popButton.Click += async (_, _) => await RunSafeAsync(() => PreviewShell.PopAsync());
 
         var popRootButton = new Button
         {
@@ -286,7 +298,7 @@ public partial class ShellShowcasePage : LuminaPage
             Content = LuminaLocalization.Get("Sandbox.ShellShowcase.PopShellRoot"),
             HorizontalAlignment = HorizontalAlignment.Left
         };
-        popRootButton.Click += async (_, _) => await PreviewShell.PopToRootAsync();
+        popRootButton.Click += async (_, _) => await RunSafeAsync(() => PreviewShell.PopToRootAsync());
 
         return new LuminaPage
         {

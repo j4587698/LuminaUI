@@ -69,8 +69,20 @@ jobs:
           dotnet restore src/LuminaUI.TreeDataGrid/LuminaUI.TreeDataGrid.csproj
           dotnet restore src/LuminaUI.Charts/LuminaUI.Charts.csproj
           dotnet restore src/LuminaUI.Markdown/LuminaUI.Markdown.csproj
+          dotnet restore src/LuminaUI.Video/LuminaUI.Video.csproj
           dotnet restore demo/LuminaUI.Demo.Desktop/LuminaUI.Demo.Desktop.csproj
           dotnet restore tests/LuminaUI.Tests/LuminaUI.Tests.csproj
+          dotnet restore tests/LuminaUI.Video.Android.Tests/LuminaUI.Video.Android.Tests.csproj
+
+      - name: Restore platform video projects (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet restore src/LuminaUI.Video.Linux/LuminaUI.Video.Linux.csproj
+
+      - name: Restore platform video projects (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          dotnet restore src/LuminaUI.Video.Windows/LuminaUI.Video.Windows.csproj
+          dotnet restore tests/LuminaUI.Video.Tests/LuminaUI.Video.Tests.csproj
 
       - name: Build
         run: |
@@ -80,7 +92,16 @@ jobs:
           dotnet build src/LuminaUI.TreeDataGrid/LuminaUI.TreeDataGrid.csproj --configuration "$CONFIGURATION" --no-restore -p:ContinuousIntegrationBuild=true
           dotnet build src/LuminaUI.Charts/LuminaUI.Charts.csproj --configuration "$CONFIGURATION" --no-restore -p:ContinuousIntegrationBuild=true
           dotnet build src/LuminaUI.Markdown/LuminaUI.Markdown.csproj --configuration "$CONFIGURATION" --no-restore -p:ContinuousIntegrationBuild=true
+          dotnet build src/LuminaUI.Video/LuminaUI.Video.csproj --configuration "$CONFIGURATION" --no-restore -p:ContinuousIntegrationBuild=true
           dotnet build demo/LuminaUI.Demo.Desktop/LuminaUI.Demo.Desktop.csproj --configuration "$CONFIGURATION" --no-restore -p:ContinuousIntegrationBuild=true
+
+      - name: Build platform video backend (Linux)
+        if: runner.os == 'Linux'
+        run: dotnet build src/LuminaUI.Video.Linux/LuminaUI.Video.Linux.csproj --configuration "$CONFIGURATION" --no-restore -p:ContinuousIntegrationBuild=true
+
+      - name: Build platform video backend (Windows)
+        if: runner.os == 'Windows'
+        run: dotnet build src/LuminaUI.Video.Windows/LuminaUI.Video.Windows.csproj --configuration "$CONFIGURATION" --no-restore -p:ContinuousIntegrationBuild=true
 
       - name: Test
         run: |
@@ -88,3 +109,41 @@ jobs:
             --configuration "$CONFIGURATION" \
             --logger "console;verbosity=normal" \
             -p:ContinuousIntegrationBuild=true
+          dotnet test tests/LuminaUI.Video.Android.Tests/LuminaUI.Video.Android.Tests.csproj \
+            --configuration "$CONFIGURATION" \
+            --logger "console;verbosity=normal" \
+            -p:ContinuousIntegrationBuild=true
+
+      - name: Test video controls and Windows backend
+        if: runner.os == 'Windows'
+        run: |
+          dotnet test tests/LuminaUI.Video.Tests/LuminaUI.Video.Tests.csproj \
+            --configuration "$CONFIGURATION" \
+            --logger "console;verbosity=normal" \
+            -p:ContinuousIntegrationBuild=true
+
+  build-android:
+    name: Build Android video backend and demo
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Install Android workload
+        run: dotnet workload install android
+
+      - name: Build Android backend and demo
+        run: |
+          dotnet build src/LuminaUI.Video.Android/LuminaUI.Video.Android.csproj --configuration "$CONFIGURATION" -p:ContinuousIntegrationBuild=true
+          dotnet build demo/LuminaUI.Demo.Android/LuminaUI.Demo.Android.csproj --configuration Debug -p:ContinuousIntegrationBuild=true

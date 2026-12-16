@@ -112,6 +112,10 @@ public class LuminaShell : ContentControl, ILuminaOverlayHost
 
     private bool _syncingNavigationKey;
 
+    private IDisposable? _menuDrawerBackgroundBinding;
+
+    private IDisposable? _menuDrawerLengthBinding;
+
     private bool _syncingOverlayHostFromShell;
 
     private bool _syncingOverlayHostFromHost;
@@ -1048,24 +1052,35 @@ public class LuminaShell : ContentControl, ILuminaOverlayHost
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        ObserveMenuHeader(MenuHeader as Control);
         ObserveFooterContent(FooterContent as Control);
         ObserveMenuFooter(MenuFooter as Control);
+        ObserveOverlayHost(_overlayHost);
+        ObserveNavigationHost(_navigationHost);
         RegisterAttachedShell();
         AttachBackRequestedHandler();
-        SyncNavigationHostContent();
+        SyncOverlayHostFromShell();
+        if (_navigationHost?.CurrentPage is { } currentPage)
+        {
+            SetActivePage(currentPage);
+        }
+        else
+        {
+            SyncNavigationHostContent();
+        }
+        UpdateNavigationStackState();
         UpdateEffectiveShellChrome();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         DetachBackRequestedHandler();
+        ObserveMenuHeader(null);
         ObserveFooterContent(null);
         ObserveMenuFooter(null);
         ObserveOverlayHost(null);
-        _overlayHost = null;
         CloseMenuDrawer(forceClearContent: true);
         ObserveNavigationHost(null);
-        _navigationHost = null;
         UpdateNavigationStackState();
         if (_activePage != null)
         {
@@ -1437,8 +1452,10 @@ public class LuminaShell : ContentControl, ILuminaOverlayHost
             Content = CreateMenuDrawerContent()
         };
         LuminaPickerResources.BindResource(drawer, TemplatedControl.CornerRadiusProperty, "LuminaShellTopMenuDrawerCornerRadius");
-        drawer.Bind(TemplatedControl.BackgroundProperty, this.GetObservable(PaneBackgroundProperty));
-        drawer.Bind(LuminaDrawer.DrawerLengthProperty, this.GetObservable(OpenPaneLengthProperty));
+        _menuDrawerBackgroundBinding?.Dispose();
+        _menuDrawerLengthBinding?.Dispose();
+        _menuDrawerBackgroundBinding = drawer.Bind(TemplatedControl.BackgroundProperty, this.GetObservable(PaneBackgroundProperty));
+        _menuDrawerLengthBinding = drawer.Bind(LuminaDrawer.DrawerLengthProperty, this.GetObservable(OpenPaneLengthProperty));
         return drawer;
     }
 
@@ -1562,9 +1579,13 @@ public class LuminaShell : ContentControl, ILuminaOverlayHost
         _menuDrawerHeaderBinding?.Dispose();
         _menuDrawerContentBinding?.Dispose();
         _menuDrawerFooterBinding?.Dispose();
+        _menuDrawerBackgroundBinding?.Dispose();
+        _menuDrawerLengthBinding?.Dispose();
         _menuDrawerHeaderBinding = null;
         _menuDrawerContentBinding = null;
         _menuDrawerFooterBinding = null;
+        _menuDrawerBackgroundBinding = null;
+        _menuDrawerLengthBinding = null;
 
         if (_menuDrawerHeaderPresenter != null)
         {
@@ -1581,6 +1602,7 @@ public class LuminaShell : ContentControl, ILuminaOverlayHost
             _menuDrawerFooterPresenter.Content = null;
             _menuDrawerFooterPresenter = null;
         }
+        _menuDrawerHeader = null;
         _menuDrawerFooter = null;
         if (_menuDrawer != null)
         {

@@ -141,6 +141,7 @@ internal sealed class AndroidVideoVisual : Control
         }
         if (usingFallback) InvalidateArrange();
         else InvalidateVisual();
+        owner.NotifyVisualAttachmentChanged(this, VisualGeneration);
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -153,6 +154,7 @@ internal sealed class AndroidVideoVisual : Control
         if (!usingFallback)
             directState.StopAndRelease(permanent: false);
         base.OnDetachedFromVisualTree(e);
+        owner.NotifyVisualAttachmentChanged(this, VisualGeneration);
     }
 
     private void OnScalingChanged(object? sender, EventArgs e)

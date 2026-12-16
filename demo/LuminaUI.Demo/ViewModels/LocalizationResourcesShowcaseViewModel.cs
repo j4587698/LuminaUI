@@ -29,7 +29,7 @@ public partial class LocalizationResourcesShowcaseViewModel : ObservableObject
         _copyToClipboardAsync = copyToClipboardAsync;
         _copyKeyCommand = new AsyncRelayCommand<string?>(CopyKeyAsync);
         Refresh();
-        LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        DemoWeakEvents.SubscribeLanguageChanged(this, vm => vm.OnLanguageChanged(null, EventArgs.Empty));
     }
 
     [ObservableProperty]

@@ -220,20 +220,22 @@ public class LuminaPopConfirm : ContentControl
     {
         base.OnAttachedToVisualTree(e);
         LuminaLocalization.LanguageChanged += OnLanguageChanged;
+        AttachTemplateHandlers();
+        SetTargetChild(Content as Control);
         UpdateDefaultButtonText();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         LuminaLocalization.LanguageChanged -= OnLanguageChanged;
-        DetachTemplateHandlers();
+        DetachTemplateHandlers(clearReferences: false);
         DetachTargetChild();
         base.OnDetachedFromVisualTree(e);
     }
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
     {
-        DetachTemplateHandlers();
+        DetachTemplateHandlers(clearReferences: true);
         base.OnApplyTemplate(e);
         _targetHost = e.NameScope.Find<Control>("PART_TargetHost");
         _closeButton = e.NameScope.Find<Button>("PART_CloseButton");
@@ -268,6 +270,7 @@ public class LuminaPopConfirm : ContentControl
 
     private void AttachTemplateHandlers()
     {
+        DetachTemplateHandlers(clearReferences: false);
         if (_targetHost != null)
         {
             _targetHost.AddHandler(InputElement.PointerReleasedEvent, OnTargetPointerReleased, RoutingStrategies.Bubble, handledEventsToo: true);
@@ -288,7 +291,7 @@ public class LuminaPopConfirm : ContentControl
         }
     }
 
-    private void DetachTemplateHandlers()
+    private void DetachTemplateHandlers(bool clearReferences)
     {
         if (_targetHost != null)
         {
@@ -308,10 +311,13 @@ public class LuminaPopConfirm : ContentControl
         {
             _confirmButton.Click -= OnConfirmClick;
         }
-        _targetHost = null;
-        _closeButton = null;
-        _cancelButton = null;
-        _confirmButton = null;
+        if (clearReferences)
+        {
+            _targetHost = null;
+            _closeButton = null;
+            _cancelButton = null;
+            _confirmButton = null;
+        }
     }
 
     private void OnTargetPointerReleased(object? sender, PointerReleasedEventArgs e)

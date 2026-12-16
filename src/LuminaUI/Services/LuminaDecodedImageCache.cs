@@ -75,11 +75,28 @@ public sealed class LuminaDecodedImageCache
     }
 
     public bool TryGet(string key, out IImage image)
+        => TryGet(key, null, out image);
+
+    internal bool TryGet(string key, TimeSpan? maximumAge, out IImage image)
     {
         lock (_gate)
         {
             if (_map.TryGetValue(key, out LinkedListNode<Entry>? node))
             {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                if (node.Value.ExpiresAt <= now)
+                {
+                    _lru.Remove(node);
+                    _map.Remove(key);
+                    _sizeBytes -= node.Value.SizeBytes;
+                    image = null!;
+                    return false;
+                }
+                if (maximumAge is { } age && (age <= TimeSpan.Zero || now - node.Value.CreatedAt >= age))
+                {
+                    image = null!;
+                    return false;
+                }
                 _lru.Remove(node);
                 _lru.AddFirst(node);
                 image = node.Value.Image;
@@ -92,6 +109,9 @@ public sealed class LuminaDecodedImageCache
     }
 
     public void Set(string key, IImage image)
+        => Set(key, image, DateTimeOffset.UtcNow, DateTimeOffset.MaxValue);
+
+    internal void Set(string key, IImage image, DateTimeOffset createdAt, DateTimeOffset expiresAt)
     {
         if (image == null)
         {
@@ -104,13 +124,13 @@ public sealed class LuminaDecodedImageCache
             {
                 _lru.Remove(existing);
                 _sizeBytes -= existing.Value.SizeBytes;
-                existing.Value = new Entry(key, image, EstimateSizeBytes(image));
+                existing.Value = new Entry(key, image, EstimateSizeBytes(image), createdAt, expiresAt);
                 _sizeBytes += existing.Value.SizeBytes;
                 _lru.AddFirst(existing);
             }
             else
             {
-                LinkedListNode<Entry> node = new(new Entry(key, image, EstimateSizeBytes(image)));
+                LinkedListNode<Entry> node = new(new Entry(key, image, EstimateSizeBytes(image), createdAt, expiresAt));
                 _lru.AddFirst(node);
                 _map[key] = node;
                 _sizeBytes += node.Value.SizeBytes;
@@ -167,11 +187,13 @@ public sealed class LuminaDecodedImageCache
 
     private struct Entry
     {
-        public Entry(string key, IImage image, long sizeBytes)
+        public Entry(string key, IImage image, long sizeBytes, DateTimeOffset createdAt, DateTimeOffset expiresAt)
         {
             Key = key;
             Image = image;
             SizeBytes = sizeBytes;
+            CreatedAt = createdAt;
+            ExpiresAt = expiresAt;
         }
 
         public string Key { get; }
@@ -179,5 +201,8 @@ public sealed class LuminaDecodedImageCache
         public IImage Image { get; }
 
         public long SizeBytes { get; }
+
+        public DateTimeOffset CreatedAt { get; }
+        public DateTimeOffset ExpiresAt { get; }
     }
 }

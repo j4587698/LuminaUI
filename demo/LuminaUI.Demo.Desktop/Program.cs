@@ -41,8 +41,8 @@ internal static class Program
         }
         catch (Exception e)
         {
-            Console.WriteLine(e);
-            Console.ReadLine();
+            Console.Error.WriteLine(e);
+            Environment.ExitCode = 1;
         }
     }
 
