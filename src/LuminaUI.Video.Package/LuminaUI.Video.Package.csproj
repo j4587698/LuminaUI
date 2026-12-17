@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFrameworks>net11.0;net11.0-windows10.0.19041.0;net11.0-android;net11.0-ios;net11.0-macos</TargetFrameworks>
+    <TargetFrameworks>net11.0;net11.0-windows10.0.19041.0;net11.0-android;net11.0-ios;net11.0-macos;net11.0-browser</TargetFrameworks>
     <SupportedOSPlatformVersion Condition="'$(TargetFramework)' == 'net11.0-android'">24</SupportedOSPlatformVersion>
     <PackageId>LuminaUI.Video</PackageId>
     <PackageReadmeFile>VIDEO-README.md</PackageReadmeFile>
@@ -21,6 +21,8 @@
                       Condition="'$(TargetFramework)' == 'net11.0'" />
     <ProjectReference Include="..\LuminaUI.Video.Apple\LuminaUI.Video.Apple.csproj"
                       Condition="'$(TargetFramework)' == 'net11.0-ios' Or '$(TargetFramework)' == 'net11.0-macos'" />
+    <ProjectReference Include="..\LuminaUI.Video.Browser\LuminaUI.Video.Browser.csproj"
+                      Condition="'$(TargetFramework)' == 'net11.0-browser'" />
   </ItemGroup>
   <Target Name="AddPackagePlaceholder">
     <PropertyGroup>

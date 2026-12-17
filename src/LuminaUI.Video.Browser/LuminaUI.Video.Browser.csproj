@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Razor">
+  <PropertyGroup>
+    <TargetFramework>net11.0-browser</TargetFramework>
+    <Description>Browser WebAssembly HTML5 video + WebGL2 backend for LuminaUI.Video.</Description>
+    <IsPackable>true</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SupportedOSPlatformVersion>1.0</SupportedOSPlatformVersion>
+    <StaticWebAssetBasePath>_content/LuminaUI.Video.Browser</StaticWebAssetBasePath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia.Skia" />
+    <ProjectReference Include="..\LuminaUI.Video\LuminaUI.Video.csproj" />
+  </ItemGroup>
+</Project>
