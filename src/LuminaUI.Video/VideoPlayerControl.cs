@@ -655,7 +655,12 @@ public class VideoPlayerControl : TemplatedControl
         }
     }
 
-    private void OnPlayPauseClick(object? sender, RoutedEventArgs e) => TogglePlayPause();
+    private void OnPlayPauseClick(object? sender, RoutedEventArgs e)
+    {
+        if (ReferenceEquals(sender, centerPlayButton))
+            Focus();
+        TogglePlayPause();
+    }
     private void OnRewindClick(object? sender, RoutedEventArgs e) { singleClickTimer.Stop(); SeekBy(TimeSpan.FromSeconds(-10)); }
     private void OnForwardClick(object? sender, RoutedEventArgs e) { singleClickTimer.Stop(); SeekBy(TimeSpan.FromSeconds(10)); }
     private void OnStopClick(object? sender, RoutedEventArgs e)

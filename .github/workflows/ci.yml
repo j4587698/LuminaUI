@@ -147,3 +147,23 @@ jobs:
         run: |
           dotnet build src/LuminaUI.Video.Android/LuminaUI.Video.Android.csproj --configuration "$CONFIGURATION" -p:ContinuousIntegrationBuild=true
           dotnet build demo/LuminaUI.Demo.Android/LuminaUI.Demo.Android.csproj --configuration Debug -p:ContinuousIntegrationBuild=true
+
+  build-browser:
+    name: Build Browser WASM video backend and demo
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Install WebAssembly workload
+        run: dotnet workload install wasm-tools
+
+      - name: Build Browser video backend and demo
+        run: |
+          dotnet build src/LuminaUI.Video.Browser/LuminaUI.Video.Browser.csproj --configuration "$CONFIGURATION" -p:ContinuousIntegrationBuild=true
+          dotnet build demo/LuminaUI.Demo.Browser/LuminaUI.Demo.Browser.csproj --configuration Debug -p:ContinuousIntegrationBuild=true

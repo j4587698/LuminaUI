@@ -18,7 +18,7 @@ Backdrop blur updates automatically. The deprecated `AcrylicCached` and `Cached`
 | `LuminaUI.TreeDataGrid` | Lumina theme integration for TreeDataGrid.Avalonia. |
 | `LuminaUI.Charts` | Lumina-themed, custom-drawn chart controls: line/area, bar, scatter, pie/donut, and radar. |
 | `LuminaUI.Markdown` | Lumina-themed Markdown renderer: headings, lists, tables, code blocks, quotes, images, and clickable links. |
-| `LuminaUI.Video` | Cross-platform Avalonia video player (`VideoView`, `VideoPlayerControl`) with GPU-accelerated backends for Windows (D3D11), Android (ExoPlayer + Skia OES), Linux (`libmpv` OpenGL/VA-API), and macOS/iOS (AVFoundation + Metal). |
+| `LuminaUI.Video` | Cross-platform Avalonia video player (`VideoView`, `VideoPlayerControl`) with GPU-accelerated backends for Windows (D3D11), Android (ExoPlayer + Skia OES), Linux (`libmpv` OpenGL/VA-API), macOS/iOS (AVFoundation + Metal), and Browser WebAssembly (HTML5 `<video>` + WebGL2 Skia direct). |
 
 ## Features
 
@@ -30,7 +30,7 @@ Backdrop blur updates automatically. The deprecated `AcrylicCached` and `Cached`
 - Data entry and display: text inputs, OTP input, forms, selection controls, pickers, date range picker, range slider, pagination, descriptions, properties, timeline, steps, indexed lists, and linked categories.
 - Charts: a themable chart family including Cartesian line/area, grouped bar, scatter, spline, step-line, and combo/mixed series; plus pie/donut and radar charts. Configurable numeric/category axes, custom tick steps and label formatters, per-pixel decimation for large series, hover crosshairs and slice/polygon tooltips, reactive live data via observable collections, animated data-change transitions (including continuous live-stream morph), and fixed-axis viewports for real-time dashboards.
 - Markdown: a Markdig-backed renderer whose document tree is themed by Lumina - headings, lists, tables, code blocks, quotes, images and clickable links, with selection and copy.
-- Video: `VideoView` and templated `VideoPlayerControl` with a dark frosted-glass floating toolbar (play/pause, ±10s skip, stop, buffered seek bar, playback speed `0.5x–2x`, loop toggle, 3-state volume/mute, fullscreen, center play/replay badge & buffering spinner, keyboard shortcuts, and structured `VideoErrorCode`). Backed by native GPU pipelines on Windows (MediaPlayer + D3D11 shared textures), Android (Media3 ExoPlayer + direct Skia OES), Linux (`libmpv` OpenGL + VA-API hardware decoding with software fallback), and macOS/iOS (AVFoundation + Skia Metal). See [src/LuminaUI.Video/README.md](src/LuminaUI.Video/README.md) for platform details.
+- Video: `VideoView` and templated `VideoPlayerControl` with a dark frosted-glass floating toolbar (play/pause, ±10s skip, stop, buffered seek bar, playback speed `0.5x–2x`, loop toggle, 3-state volume/mute, fullscreen, center play/replay badge & buffering spinner, keyboard shortcuts, and structured `VideoErrorCode`). Backed by native GPU pipelines on Windows (MediaPlayer + D3D11 shared textures), Android (Media3 ExoPlayer + direct Skia OES), Linux (`libmpv` OpenGL + VA-API hardware decoding with software fallback), macOS/iOS (AVFoundation + Skia Metal), and Browser WebAssembly (HTML5 `<video>` + direct WebGL2 Skia with Canvas 2D fallback). See [src/LuminaUI.Video/README.md](src/LuminaUI.Video/README.md) for platform details.
 - Localization resources with application-level override support.
 - Shared demo project with Desktop, Browser, Android, and iOS hosts.
 
@@ -139,7 +139,7 @@ Handlers at the same priority run from the deepest visual owner outward, then in
 
 ### Video player
 
-Install the `LuminaUI.Video` meta-package (`.NET 11`) in both your shared UI project and platform host projects; NuGet automatically selects the matching backend (`WindowsVideoPlayer`, `AndroidVideoPlayer`, `LinuxVideoPlayer`, or `AppleVideoPlayer`). Linux hosts require system `libmpv` installed (e.g. `sudo apt install libmpv2`, `sudo dnf install mpv-libs`, or `sudo pacman -S mpv`).
+Install the `LuminaUI.Video` meta-package (`.NET 11`) in both your shared UI project and platform host projects; NuGet automatically selects the matching backend (`WindowsVideoPlayer`, `AndroidVideoPlayer`, `LinuxVideoPlayer`, `AppleVideoPlayer`, or `BrowserVideoPlayer`). Linux hosts require system `libmpv` installed (e.g. `sudo apt install libmpv2`, `sudo dnf install mpv-libs`, or `sudo pacman -S mpv`). Browser hosts require CORS headers (`Access-Control-Allow-Origin`) for cross-origin URLs or a local file (`LoadStreamAsync`).
 
 ```xml
 <luminaVideo:VideoPlayerControl x:Name="PlayerControl"
@@ -186,6 +186,7 @@ src/
   LuminaUI.Video.Android/  Android Media3 ExoPlayer + Skia OES backend.
   LuminaUI.Video.Linux/    Linux libmpv OpenGL/VA-API backend (pure P/Invoke).
   LuminaUI.Video.Apple/    macOS/iOS AVFoundation + Skia Metal backend.
+  LuminaUI.Video.Browser/  Browser WebAssembly HTML5 <video> + WebGL2 Skia backend.
 
 demo/
   LuminaUI.Demo/           Shared demo views and view models (includes Components -> Video Player).

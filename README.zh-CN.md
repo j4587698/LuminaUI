@@ -18,7 +18,7 @@ NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、�
 | `LuminaUI.TreeDataGrid` | TreeDataGrid.Avalonia 的 Lumina 主题集成。 |
 | `LuminaUI.Charts` | 基于 Lumina 主题的手绘图表控件：折线/面积、柱状、散点、饼图/环形图与雷达图。 |
 | `LuminaUI.Markdown` | 基于 Lumina 主题的 Markdown 渲染控件：标题、列表、表格、代码块、引用、图片与可点击链接。 |
-| `LuminaUI.Video` | 跨平台 Avalonia 视频播放控件（`VideoView`、`VideoPlayerControl`），内置 Windows（D3D11）、Android（ExoPlayer + Skia OES）、Linux（`libmpv` OpenGL/VA-API）与 macOS/iOS（AVFoundation + Metal）GPU 加速后端。 |
+| `LuminaUI.Video` | 跨平台 Avalonia 视频播放控件（`VideoView`、`VideoPlayerControl`），内置 Windows（D3D11）、Android（ExoPlayer + Skia OES）、Linux（`libmpv` OpenGL/VA-API）、macOS/iOS（AVFoundation + Metal）与 Browser WebAssembly（HTML5 `<video>` + WebGL2 Skia 直绘）GPU 加速后端。 |
 
 ## 功能概览
 
@@ -30,7 +30,7 @@ NuGet 包当前支持 `.NET 8`、`.NET 9`、`.NET 10` 和 `.NET 11`。桌面、�
 - 数据录入与展示：文本输入、验证码输入、表单、选择控件、选择器、日期范围、范围滑块、分页、描述列表、属性列表、时间线、步骤条、索引列表和联动分类。
 - 图表：一个可主题化的图表家族，包含笛卡尔折线/面积、分组柱状、散点、样条、阶梯折线、组合/混合序列；以及饼图/环形图和雷达图。支持可配置的数值/类别轴、自定义刻度步长与标签格式化、大数据逐像素降采样、悬停十字线与扇区/多边形提示框、基于可观察集合的响应式实时数据、数据变化过渡动画（含连续实时流动形变）、固定轴实时仪表盘视口。
 - Markdown：基于 Markdig 解析、由 Lumina 主题渲染的文档控件，支持标题、列表、表格、代码块、引用、图片与可点击链接，文本可选中复制。
-- 视频播放：提供 `VideoView` 与可模板化的 `VideoPlayerControl`，内置深色毛玻璃悬浮控制栏（播放/暂停、快退/快进 10 秒、停止、带缓冲条的进度条、`0.5x–2x` 倍速菜单、循环播放、三段音量/静音、全屏、中央播放/重播浮标与缓冲加载环、快捷键以及结构化 `VideoErrorCode`）。底层覆盖 Windows（MediaPlayer + D3D11 共享纹理）、Android（Media3 ExoPlayer + Skia OES 直绘）、Linux（纯 P/Invoke `libmpv` OpenGL + VA-API 硬解与软件回退）与 macOS/iOS（AVFoundation + Skia Metal）。各平台说明详见 [src/LuminaUI.Video/README.md](src/LuminaUI.Video/README.md)。
+- 视频播放：提供 `VideoView` 与可模板化的 `VideoPlayerControl`，内置深色毛玻璃悬浮控制栏（播放/暂停、快退/快进 10 秒、停止、带缓冲条的进度条、`0.5x–2x` 倍速菜单、循环播放、三段音量/静音、全屏、中央播放/重播浮标与缓冲加载环、快捷键以及结构化 `VideoErrorCode`）。底层覆盖 Windows（MediaPlayer + D3D11 共享纹理）、Android（Media3 ExoPlayer + Skia OES 直绘）、Linux（纯 P/Invoke `libmpv` OpenGL + VA-API 硬解与软件回退）、macOS/iOS（AVFoundation + Skia Metal）与 Browser WebAssembly（HTML5 `<video>` + WebGL2 Skia 直绘与 Canvas 2D 回退）。各平台说明详见 [src/LuminaUI.Video/README.md](src/LuminaUI.Video/README.md)。
 - 支持应用层覆盖的本地化资源。
 - 共享 Demo 项目，并提供 Desktop、Browser、Android 和 iOS 宿主。
 
@@ -139,7 +139,7 @@ LuminaLocalization.RegisterResourceManager(resourceManager, CultureInfo.GetCultu
 
 ### 视频播放器
 
-在共享 UI 项目和各平台宿主项目中安装 `LuminaUI.Video` 元包（`.NET 11`），NuGet 会按目标框架自动引入对应平台后端（`WindowsVideoPlayer`、`AndroidVideoPlayer`、`LinuxVideoPlayer` 或 `AppleVideoPlayer`）。Linux 宿主需要系统已安装 `libmpv` 运行时（如 Ubuntu/Debian 执行 `sudo apt install libmpv2`，Fedora 执行 `sudo dnf install mpv-libs`，Arch 执行 `sudo pacman -S mpv`）。
+在共享 UI 项目和各平台宿主项目中安装 `LuminaUI.Video` 元包（`.NET 11`），NuGet 会按目标框架自动引入对应平台后端（`WindowsVideoPlayer`、`AndroidVideoPlayer`、`LinuxVideoPlayer`、`AppleVideoPlayer` 或 `BrowserVideoPlayer`）。Linux 宿主需要系统已安装 `libmpv` 运行时（如 Ubuntu/Debian 执行 `sudo apt install libmpv2`，Fedora 执行 `sudo dnf install mpv-libs`，Arch 执行 `sudo pacman -S mpv`）；浏览器宿主播放跨域网络视频需目标服务器返回 CORS（`Access-Control-Allow-Origin`），也支持通过 `LoadStreamAsync` 播放本地选择的文件。
 
 ```xml
 <luminaVideo:VideoPlayerControl x:Name="PlayerControl"
@@ -186,6 +186,7 @@ src/
   LuminaUI.Video.Android/  Android Media3 ExoPlayer + Skia OES 后端。
   LuminaUI.Video.Linux/    Linux libmpv OpenGL/VA-API 后端（纯 P/Invoke）。
   LuminaUI.Video.Apple/    macOS/iOS AVFoundation + Skia Metal 后端。
+  LuminaUI.Video.Browser/  Browser WebAssembly HTML5 <video> + WebGL2 Skia 后端。
 
 demo/
   LuminaUI.Demo/           共享 Demo 视图和 ViewModel（含 组件 → 视频播放器 页面）。

@@ -132,7 +132,19 @@ public partial class VideoShowcasePage : LuminaPage
                 Title = LuminaLocalization.Get("Sandbox.Video.Browse")
             });
             if (files.Count == 0 || player is null || !ReferenceEquals(_player, player)) return;
-            var path = files[0].TryGetLocalPath() ?? files[0].Path.ToString();
+            var file = files[0];
+            if (DemoPlatformServices.LoadVideoFileAsync is { } loadFileAsync)
+            {
+                ErrorStatus.IsVisible = false;
+                Address.Text = file.Name;
+                if (await loadFileAsync(player, file))
+                {
+                    if (ReferenceEquals(_player, player) && player.State != VideoPlaybackState.Failed)
+                        player.Play();
+                    return;
+                }
+            }
+            var path = file.TryGetLocalPath() ?? file.Path.ToString();
             Address.Text = path;
             Load(path);
         }

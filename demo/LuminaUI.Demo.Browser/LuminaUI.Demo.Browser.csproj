@@ -27,6 +27,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\LuminaUI.Video.Browser\LuminaUI.Video.Browser.csproj" />
     <ProjectReference Include="..\LuminaUI.Demo\LuminaUI.Demo.csproj" />
   </ItemGroup>
 </Project>

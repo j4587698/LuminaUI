@@ -162,8 +162,8 @@ jobs:
         with:
           dotnet-version: 11.0.x
 
-      - name: Install mobile and Apple workloads
-        run: dotnet workload install android ios macos
+      - name: Install mobile, Apple, and WebAssembly workloads
+        run: dotnet workload install android ios macos wasm-tools
 
       - name: Test Android cleanup coordinator
         run: |
@@ -180,6 +180,7 @@ jobs:
           dotnet pack src/LuminaUI.Video.Windows/LuminaUI.Video.Windows.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true /p:EnableWindowsTargeting=true
           dotnet pack src/LuminaUI.Video.Android/LuminaUI.Video.Android.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true
           dotnet pack src/LuminaUI.Video.Apple/LuminaUI.Video.Apple.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true
+          dotnet pack src/LuminaUI.Video.Browser/LuminaUI.Video.Browser.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true
           dotnet pack src/LuminaUI.Video.Package/LuminaUI.Video.Package.csproj --configuration "$CONFIGURATION" --output artifacts/video-packages /p:ContinuousIntegrationBuild=true /p:EnableWindowsTargeting=true
 
       - name: Upload video NuGet artifacts
