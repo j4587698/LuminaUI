@@ -27,8 +27,7 @@
   <Target Name="AddPackagePlaceholder">
     <PropertyGroup>
       <_VideoPackageFramework>$(TargetFramework)</_VideoPackageFramework>
-      <_VideoPackageFramework Condition="'$(TargetFramework)' == 'net11.0-android'">$(TargetFramework)$(TargetPlatformVersion)</_VideoPackageFramework>
-      <_VideoPackageFramework Condition="'$(TargetFramework)' == 'net11.0-ios' Or '$(TargetFramework)' == 'net11.0-macos'">$(TargetFramework)$(TargetPlatformVersion)</_VideoPackageFramework>
+      <_VideoPackageFramework Condition="'$(TargetFramework)' == 'net11.0-android' Or '$(TargetFramework)' == 'net11.0-ios' Or '$(TargetFramework)' == 'net11.0-macos' Or '$(TargetFramework)' == 'net11.0-browser'">$(TargetFramework)$(TargetPlatformVersion)</_VideoPackageFramework>
     </PropertyGroup>
     <ItemGroup>
       <TfmSpecificPackageFile Include="$(MSBuildProjectDirectory)\_._">
